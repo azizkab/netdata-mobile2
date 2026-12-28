@@ -3,7 +3,7 @@ import SystemMetrics, { ThermalZone } from '../native/SystemMetrics';
 import NetworkMetrics, { WifiInfo, MobileInfo } from '../native/NetworkMetrics';
 import LocationTracker, { LocationPoint, onLocation } from '../native/LocationTracker';
 import { insert, saveDeviceInfo } from '../database/db';
-import { autoSync, SYNC_INTERVAL_MS } from './sync';
+import { autoSync, SYNC_INTERVAL_MS, getLastRisk } from './sync';
 import FlowMonitor from '../native/FlowMonitor';
 import SignalingMonitor from '../native/SignalingMonitor';
 
@@ -16,7 +16,24 @@ export interface GpsPoint extends LocationPoint {
   cellId: number | null;
   pci: number | null;
   band: string;
+  // Valeurs mesurées au moment du point (affichées sur la carte)
+  operator?: string | null;
+  tac?: number | null;
+  signal_dbm?: number | null;
+  rsrp?: number | null;
+  rsrq?: number | null;
+  sinr?: number | null;
+  wifi_rssi?: number | null;
+  transport?: string | null;
+  rx_rate?: number | null;
+  tx_rate?: number | null;
+  battery_level?: number | null;
+  cpu_usage?: number | null;
+  risk_score?: number | null;
 }
+
+// Dernières valeurs mesurées par la collecte, recopiées dans chaque point GPS
+const latest: Partial<GpsPoint> = {};
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -53,12 +70,23 @@ const startGps = async () => {
       } catch {
         // infos cellule indisponibles : le point est quand même enregistré
       }
+      let riskScore: number | null = null;
+      try {
+        riskScore = (await getLastRisk())?.risk_score ?? null;
+      } catch {
+        // pas encore de score
+      }
       const point: GpsPoint = {
         ...loc,
+        ...latest,
         networkType: mobile?.networkType ?? 'N/A',
         cellId: mobile?.cellId ?? null,
         pci: mobile?.pci ?? null,
         band: mobile?.band ?? 'N/A',
+        operator: mobile?.operator ?? null,
+        tac: mobile?.tac ?? null,
+        signal_dbm: mobile?.signalDbm ?? null,
+        risk_score: riskScore,
       };
       try {
         await insert('gps_metrics', point);
@@ -104,6 +132,10 @@ const collectSignaling = async () => {
   try {
     const snapshot = await SignalingMonitor.getRadioSnapshot();
     await insert('rrc_messages', { event: 'measurement_report', ...snapshot }, 'measurement');
+    const cell = snapshot.serving.find(c => c.registered) ?? snapshot.serving[0];
+    latest.rsrp = cell?.rsrp ?? null;
+    latest.rsrq = cell?.rsrq ?? null;
+    latest.sinr = cell?.sinr ?? null;
   } catch (e) {
     console.warn('Mesures radio :', e);
   }
@@ -173,6 +205,8 @@ export const collectOnce = async () => {
       cpu_temperature: getCpuTemp(t),
       system_temperature: t.find(z => z.type === 'xo-therm-usr')?.temp ?? null,
     });
+    latest.battery_level = b.level;
+    latest.cpu_usage = c.usagePercent;
   } catch (e) {
     console.warn('Collecte système :', e);
   }
@@ -216,6 +250,10 @@ export const collectOnce = async () => {
       },
       'passive',
     );
+    latest.transport = conn.transport;
+    latest.rx_rate = rxRate;
+    latest.tx_rate = txRate;
+    latest.wifi_rssi = wifi?.rssi ?? null;
   } catch (e) {
     console.warn('Collecte réseau :', e);
   }

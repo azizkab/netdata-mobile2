@@ -9,6 +9,10 @@ let timer = null;
 let charts = {};
 let map = null;
 let mapLayer = null;
+let mapLegend = null;
+let mapPoints = [];
+let mapMetric = 'technology';
+let mapPeriod = 3600 * 1000;
 
 const CLASS_COLORS = {
   'Normal': '#27ae60',
@@ -90,6 +94,7 @@ function cleanup() {
     map.remove();
     map = null;
     mapLayer = null;
+    mapLegend = null;
   }
 }
 
@@ -383,7 +388,20 @@ async function renderDevice(id) {
 
     <div class="grid-2">
       <div class="card"><h2>Score de risque – 24 h</h2><div class="chart-box"><canvas id="chart-risk"></canvas></div></div>
-      <div class="card"><h2>Carte (500 derniers points)</h2><div id="map"></div></div>
+      <div class="card">
+        <div class="map-head">
+          <h2>Carte</h2>
+          <div class="no-print map-controls">
+            <select id="map-metric">${Object.entries(MAP_METRICS).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('')}</select>
+            <select id="map-period">
+              <option value="3600000">Dernière heure</option>
+              <option value="86400000">24 heures</option>
+              <option value="604800000">7 jours</option>
+            </select>
+          </div>
+        </div>
+        <div id="map"></div>
+      </div>
     </div>
 
     <div class="grid-2">
@@ -422,7 +440,7 @@ async function renderDevice(id) {
         api(`/api/data/network_metrics?${qs({ device_id: id, kind: 'passive', since: hourAgo, limit: 2000 })}`),
         api(`/api/data/network_metrics?${qs({ device_id: id, kind: 'dns,tcp,http,download,upload', limit: 60 })}`),
         api(`/api/data/flow_metrics?${qs({ device_id: id, kind: 'dns', since: hourAgo, limit: 2000 })}`),
-        api(`/api/data/gps_metrics?${qs({ device_id: id, limit: 500 })}`),
+        api(`/api/data/gps_metrics?${qs({ device_id: id, since: Date.now() - mapPeriod, max_points: 2000, limit: 2000 })}`),
         api(`/api/data/rrc_messages?${qs({ device_id: id, kind: 'android_event', limit: 40 })}`),
         api(`/api/data/rrc_messages?${qs({ device_id: id, kind: 'measurement', limit: 1 })}`),
         api(`/api/data/ml_predictions?${qs({ device_id: id, kind: 'risk', since: Date.now() - 86400 * 1000, limit: 2000 })}`),
@@ -446,6 +464,18 @@ async function renderDevice(id) {
       $('#error').textContent = err.message;
     }
   };
+  $('#map-metric').value = mapMetric;
+  $('#map-period').value = String(mapPeriod);
+  $('#map-metric').addEventListener('change', e => {
+    mapMetric = e.target.value;
+    renderMap();
+  });
+  $('#map-period').addEventListener('change', e => {
+    mapPeriod = Number(e.target.value);
+    if (map) map.firstFit = true;
+    load();
+  });
+
   await load();
   timer = setInterval(load, REFRESH_MS);
 }
@@ -493,27 +523,144 @@ function renderCharts(sys, net, history) {
   ], { min: 0, max: 100 });
 }
 
+/* ---------- Carte : métrique affichée selon la position ---------- */
+
+const GREEN_RED = ['#1a9850', '#91cf60', '#fc8d59', '#d73027'];
+const GREEN_RED_3 = ['#1a9850', '#fc8d59', '#d73027'];
+const BLUES = ['#08306b', '#2171b5', '#6baed6', '#c6dbef'];
+const NO_VALUE = '#9e9e9e';
+const QUALITY = ['Excellent', 'Bon', 'Moyen', 'Faible'];
+const CAT_PALETTE = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2', '#17becf', '#bcbd22', '#393b79'];
+const isNum = v => typeof v === 'number' && !Number.isNaN(v);
+
+const MAP_METRICS = {
+  technology: { label: 'Technologie', type: 'cat',
+    get: p => (p.transport === 'Wi-Fi' ? 'Wi-Fi' : p.networkType && p.networkType !== 'N/A' && p.networkType !== 'Inconnu' ? p.networkType : null),
+    colors: { '5G SA': '#6a1b9a', '5G NSA': '#ab47bc', '4G': '#1e5aa0', '3G': '#e67e22', '2G': '#c0392b', 'Wi-Fi': '#16a085', 'IWLAN': '#16a085' } },
+  signal: { label: 'Signal mobile', unit: ' dBm', get: p => p.signal_dbm, steps: [-80, -90, -100], higher: true, names: QUALITY },
+  rsrp: { label: 'RSRP', unit: ' dBm', get: p => p.rsrp, steps: [-80, -90, -100], higher: true, names: QUALITY },
+  rsrq: { label: 'RSRQ', unit: ' dB', get: p => p.rsrq, steps: [-10, -15, -20], higher: true, names: QUALITY },
+  sinr: { label: 'SINR', unit: ' dB', get: p => p.sinr, steps: [20, 13, 0], higher: true, names: QUALITY },
+  wifi: { label: 'Signal Wi-Fi', unit: ' dBm', get: p => p.wifi_rssi, steps: [-50, -60, -70], higher: true, names: QUALITY },
+  cell: { label: 'Cellule (Cell ID)', type: 'cat', get: p => p.cellId },
+  rx: { label: 'Débit reçu', unit: ' Ko/s', get: p => (isNum(p.rx_rate) ? p.rx_rate / 1024 : null),
+    steps: [1000, 100, 10], higher: true, names: ['Très élevé', 'Élevé', 'Moyen', 'Faible'], colors: BLUES },
+  battery: { label: 'Batterie', unit: ' %', get: p => p.battery_level, steps: [50, 20], higher: true, names: ['Bonne', 'Moyenne', 'Faible'] },
+  cpu: { label: 'CPU', unit: ' %', get: p => (isNum(p.cpu_usage) && p.cpu_usage >= 0 ? p.cpu_usage : null),
+    steps: [50, 80], higher: false, names: ['Normal', 'Élevé', 'Très élevé'] },
+  risk: { label: 'Score de risque', unit: '', get: p => p.risk_score, steps: [30, 55, 75], higher: false,
+    names: ['Normal', 'Anomalie réseau', 'Menace potentielle', 'Menace confirmée'], colors: ['#27ae60', '#f39c12', '#e67e22', '#c0392b'] },
+};
+
+let mapCatIndex = {};
+
+const classIndex = (m, v) => {
+  const i = m.steps.findIndex(s => (m.higher ? v >= s : v < s));
+  return i === -1 ? m.steps.length : i;
+};
+const metricPalette = m => m.colors || (m.steps.length === 2 ? GREEN_RED_3 : GREEN_RED);
+
+// Une couleur par valeur, attribuée dans l'ordre d'apparition
+function catColor(m, v) {
+  if (m.colors) return m.colors[v] || '#34495e';
+  if (!(v in mapCatIndex)) mapCatIndex[v] = Object.keys(mapCatIndex).length;
+  return CAT_PALETTE[mapCatIndex[v] % CAT_PALETTE.length];
+}
+
+function pointColor(m, p) {
+  const v = m.get(p);
+  if (v === null || v === undefined || (m.type !== 'cat' && !isNum(v))) return NO_VALUE;
+  return m.type === 'cat' ? catColor(m, v) : metricPalette(m)[classIndex(m, v)];
+}
+
+function rangeText(m, i) {
+  const s = m.steps, u = m.unit, last = s.length;
+  if (m.higher) {
+    if (i === 0) return `≥ ${s[0]}${u}`;
+    if (i === last) return `< ${s[last - 1]}${u}`;
+    return `${s[i]} à ${s[i - 1]}${u}`;
+  }
+  if (i === 0) return `< ${s[0]}${u}`;
+  if (i === last) return `≥ ${s[last - 1]}${u}`;
+  return `${s[i - 1]} à ${s[i]}${u}`;
+}
+
+function legendHtml(m, points) {
+  const dot = c => `<i style="background:${c}"></i>`;
+  const rows = [];
+  let missing = false;
+  if (m.type === 'cat') {
+    const counts = {};
+    points.forEach(p => {
+      const v = m.get(p);
+      if (v === null || v === undefined) missing = true;
+      else counts[v] = (counts[v] || 0) + 1;
+    });
+    const keys = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+    keys.slice(0, 8).forEach(k => rows.push(`${dot(catColor(m, k))}${esc(k)} (${counts[k]})`));
+    if (keys.length > 8) rows.push(`+ ${keys.length - 8} autre(s)`);
+  } else {
+    m.names.forEach((name, i) => rows.push(`${dot(metricPalette(m)[i])}${esc(name)} : ${esc(rangeText(m, i))}`));
+    missing = points.some(p => !isNum(m.get(p)));
+  }
+  if (missing) rows.push(`${dot(NO_VALUE)}Pas de mesure`);
+  return `<b>${esc(m.label)}</b><br>${rows.length ? rows.join('<br>') : 'Aucun point'}`;
+}
+
+function pointPopup(p) {
+  const kb = v => (isNum(v) ? v / 1024 : null);
+  const rows = [
+    ['Date', dateTime(p.timestamp)],
+    ['Position', `${Number(p.latitude).toFixed(5)}, ${Number(p.longitude).toFixed(5)}${isNum(p.accuracy) ? ` (± ${p.accuracy.toFixed(0)} m)` : ''}`],
+    ['Vitesse', isNum(p.speed) ? `${(p.speed * 3.6).toFixed(1)} km/h` : 'N/A'],
+    ['Connexion', p.transport || 'N/A'],
+    ['Réseau', `${p.networkType || 'N/A'}${p.operator ? ` · ${p.operator}` : ''}`],
+    ['Cell ID / PCI / TAC', [p.cellId, p.pci, p.tac].map(v => v ?? 'N/A').join(' / ')],
+    ['Bande', p.band || 'N/A'],
+    ['Signal', n(p.signal_dbm, 0, ' dBm')],
+    ['RSRP / RSRQ / SINR', `${n(p.rsrp, 0, ' dBm')} / ${n(p.rsrq, 0, ' dB')} / ${n(p.sinr, 0, ' dB')}`],
+    ['Wi-Fi', n(p.wifi_rssi, 0, ' dBm')],
+    ['Débit reçu / envoyé', `${n(kb(p.rx_rate), 1, ' Ko/s')} / ${n(kb(p.tx_rate), 1, ' Ko/s')}`],
+    ['Batterie', n(p.battery_level, 0, ' %')],
+    ['CPU', n(isNum(p.cpu_usage) && p.cpu_usage >= 0 ? p.cpu_usage : null, 0, ' %')],
+    ['Score de risque', n(p.risk_score, 0)],
+  ];
+  return `<table class="map-popup">${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>`;
+}
+
+// Sans argument : redessine les derniers points avec la métrique choisie
 function renderMap(points) {
+  if (points) mapPoints = points;
   if (!map) {
-    map = L.map('map').setView([46.6, 2.4], 5);
+    map = L.map('map', { preferCanvas: true }).setView([46.6, 2.4], 5);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
     mapLayer = L.layerGroup().addTo(map);
+    mapLegend = L.control({ position: 'bottomleft' });
+    mapLegend.onAdd = () => L.DomUtil.create('div', 'map-legend');
+    mapLegend.addTo(map);
+    // La légende est masquée pendant l'affichage du détail d'un point (sinon elle le recouvre)
+    map.on('popupopen', () => { mapLegend.getContainer().style.display = 'none'; });
+    map.on('popupclose', () => { mapLegend.getContainer().style.display = ''; });
     map.firstFit = true;
   }
   mapLayer.clearLayers();
-  if (!points.length) return;
-  const coords = points.map(p => [p.latitude, p.longitude]);
-  L.polyline(coords, { color: '#1e5aa0', weight: 4 }).addTo(mapLayer);
-  points.forEach(p => {
-    L.circleMarker([p.latitude, p.longitude], { radius: 4, color: '#dc3c3c' })
-      .bindPopup(`<b>${time(p.timestamp)}</b><br>Réseau : ${esc(p.networkType)}<br>Cell ID : ${esc(p.cellId ?? 'N/A')}<br>PCI : ${esc(p.pci ?? 'N/A')}<br>Bande : ${esc(p.band)}`)
-      .addTo(mapLayer);
-  });
-  L.marker(coords[coords.length - 1]).addTo(mapLayer);
-  if (map.firstFit) {
-    map.fitBounds(coords, { maxZoom: 16, padding: [20, 20] });
-    map.firstFit = false;
+  mapCatIndex = {};
+  const m = MAP_METRICS[mapMetric];
+  if (mapPoints.length) {
+    const coords = mapPoints.map(p => [p.latitude, p.longitude]);
+    L.polyline(coords, { color: '#7f8c8d', weight: 3, opacity: 0.6 }).addTo(mapLayer);
+    mapPoints.forEach(p => {
+      L.circleMarker([p.latitude, p.longitude], { radius: 5, weight: 1, color: '#fff', fillColor: pointColor(m, p), fillOpacity: 0.9 })
+        .bindPopup(pointPopup(p))
+        .addTo(mapLayer);
+    });
+    L.marker(coords[coords.length - 1]).bindPopup(pointPopup(mapPoints[mapPoints.length - 1])).addTo(mapLayer);
+    if (map.firstFit) {
+      map.fitBounds(coords, { maxZoom: 16, padding: [20, 20] });
+      map.firstFit = false;
+    }
   }
+  mapLegend.getContainer().innerHTML = legendHtml(m, mapPoints);
 }
 
 function renderSignaling(events, measure) {

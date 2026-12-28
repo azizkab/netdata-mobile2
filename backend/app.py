@@ -404,6 +404,22 @@ def data(collection):
     if collection not in SYNC_COLLECTIONS:
         return {"error": "Collection inconnue"}, 404
     limit = min(request.args.get("limit", 100, type=int), 2000)
+    max_points = request.args.get("max_points", type=int)
+    since = request.args.get("since", type=int)
+    if max_points and since:
+        # Échantillonnage : au plus un document par intervalle de temps (carte sur 24 h / 7 jours)
+        until = request.args.get("until", type=int) or int(time.time() * 1000)
+        bucket = max(1, -(-(until - since) // max_points))
+        pipeline = [
+            {"$match": data_query()},
+            {"$sort": {"timestamp": 1}},
+            {"$group": {"_id": {"$floor": {"$divide": ["$timestamp", bucket]}}, "doc": {"$first": "$$ROOT"}}},
+            {"$replaceRoot": {"newRoot": "$doc"}},
+            {"$project": {"_id": 0}},
+            {"$sort": {"timestamp": -1}},
+            {"$limit": min(max_points, limit)},
+        ]
+        return jsonify(list(get_db()[collection].aggregate(pipeline, allowDiskUse=True)))
     docs = get_db()[collection].find(data_query(), {"_id": 0}).sort("timestamp", -1).limit(limit)
     return jsonify(list(docs))
 

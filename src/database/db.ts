@@ -77,6 +77,17 @@ export const getRecent = async <T>(table: TableName, limit: number, kind?: strin
   return res.rows.map(row => JSON.parse(String(row.data)) as T).reverse();
 };
 
+// Retourne les lignes depuis « since », échantillonnées (au plus maxPoints, une par intervalle de temps)
+export const getSampled = async <T>(table: TableName, since: number, maxPoints: number): Promise<T[]> => {
+  const db = await getDb();
+  const bucket = Math.max(1, Math.ceil((Date.now() - since) / maxPoints));
+  const res = await db.execute(
+    `SELECT data FROM ${table} WHERE timestamp >= ? GROUP BY CAST(timestamp / ? AS INTEGER) ORDER BY timestamp`,
+    [since, bucket],
+  );
+  return res.rows.map(row => JSON.parse(String(row.data)) as T);
+};
+
 export const countRows = async (): Promise<Record<TableName, number>> => {
   const db = await getDb();
   const counts = {} as Record<TableName, number>;
