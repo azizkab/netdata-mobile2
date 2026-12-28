@@ -88,13 +88,15 @@ th { color: var(--muted); font-weight: 600; }
 .chart-box { position: relative; height: 240px; }
 #map { height: 380px; border-radius: 8px; }
 
-/* Carte : choix de la métrique, légende et détail d'un point */
+/* Carte : choix de la métrique (les styles de la carte elle-même sont dans map-core.js) */
 .map-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .map-controls { display: flex; gap: 8px; flex-wrap: wrap; }
-.map-legend { background: #fff; color: #222; padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 18px; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
-.map-legend i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }
-.map-popup td { padding: 1px 6px 1px 0; font-size: 12px; vertical-align: top; }
-.map-popup td:first-child { color: #666; }
+
+/* Carte de tous les téléphones */
+#map.map-large { height: 600px; }
+.fleet-list { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 10px; }
+.fleet-list label { cursor: pointer; }
+.fleet-list i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin: 0 6px 0 4px; vertical-align: -1px; }
 
 /* Impression (export PDF) */
 @media print {

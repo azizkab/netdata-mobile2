@@ -3,13 +3,14 @@ import SystemMetrics, { ThermalZone } from '../native/SystemMetrics';
 import NetworkMetrics, { WifiInfo, MobileInfo } from '../native/NetworkMetrics';
 import LocationTracker, { LocationPoint, onLocation } from '../native/LocationTracker';
 import { insert, saveDeviceInfo } from '../database/db';
-import { autoSync, SYNC_INTERVAL_MS, getLastRisk } from './sync';
+import { autoSync, SYNC_INTERVAL_MS, getLastRisk, RiskReport } from './sync';
 import FlowMonitor from '../native/FlowMonitor';
 import SignalingMonitor from '../native/SignalingMonitor';
 
 export const COLLECT_INTERVAL_MS = 10000;
 const GPS_INTERVAL_MS = 5000;
 const APP_TRAFFIC_INTERVAL_MS = 15 * 60 * 1000;
+const RISK_MAX_AGE_MS = 5 * 60 * 1000;
 
 export interface GpsPoint extends LocationPoint {
   networkType: string;
@@ -30,6 +31,8 @@ export interface GpsPoint extends LocationPoint {
   battery_level?: number | null;
   cpu_usage?: number | null;
   risk_score?: number | null;
+  risk_class?: string | null;
+  alerts?: string[];
 }
 
 // Dernières valeurs mesurées par la collecte, recopiées dans chaque point GPS
@@ -70,12 +73,14 @@ const startGps = async () => {
       } catch {
         // infos cellule indisponibles : le point est quand même enregistré
       }
-      let riskScore: number | null = null;
+      let risk: RiskReport | null = null;
       try {
-        riskScore = (await getLastRisk())?.risk_score ?? null;
+        risk = await getLastRisk();
       } catch {
         // pas encore de score
       }
+      // Score ignoré s'il date de plus de 5 min (pas de synchronisation récente)
+      if (risk && Date.now() - risk.timestamp > RISK_MAX_AGE_MS) risk = null;
       const point: GpsPoint = {
         ...loc,
         ...latest,
@@ -86,7 +91,9 @@ const startGps = async () => {
         operator: mobile?.operator ?? null,
         tac: mobile?.tac ?? null,
         signal_dbm: mobile?.signalDbm ?? null,
-        risk_score: riskScore,
+        risk_score: risk?.risk_score ?? null,
+        risk_class: risk?.risk_class ?? null,
+        ...(risk && risk.risk_class !== 'Normal' ? { alerts: risk.alerts } : {}),
       };
       try {
         await insert('gps_metrics', point);
