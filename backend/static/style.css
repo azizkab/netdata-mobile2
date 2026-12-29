@@ -208,6 +208,8 @@ tr:last-child td { border-bottom: 0; }
 .map-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .map-head h2 { margin: 0; }
 .map-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.signal-now { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; line-height: 1.25; }
+.signal-now .bars span { width: 5px; }
 select.small { padding: 5px 8px; font-size: 14px; }
 
 /* Carte de tous les téléphones */

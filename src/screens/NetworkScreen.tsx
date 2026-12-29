@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ScrollView, View, StyleSheet, PermissionsAndroid, TouchableOpacity } from 'react-native';
-import { Text, Theme, useThemedStyles } from '../ui/theme';
+import { Text, Theme, useTheme, useThemedStyles } from '../ui/theme';
+import { SignalSample, SignalChart, detectSignal, qualityIndex, qualityColors, signalBars, SIGNAL_SCALES, QUALITY_NAMES } from '../ui/signal';
 import NetworkMetrics, { ConnectionInfo, WifiInfo, MobileInfo } from '../native/NetworkMetrics';
 import NetworkTests, { DnsResult, TcpResult, HttpResult, ThroughputResult } from '../native/NetworkTests';
 import { insert, getRecent } from '../database/db';
 import SignalingMonitor, { SignalingEvent, CellSnapshot, RadioSnapshot, RadioCell } from '../native/SignalingMonitor';
 
 const REFRESH_MS = 2000;
+const SIGNAL_HISTORY = 150;   // 150 mesures toutes les 2 s : 5 min de courbe
 
 // URLs et serveurs de référence pour les tests actifs
 const DNS_DOMAIN = 'google.com';
@@ -93,6 +95,8 @@ const cellMeasures = (c: RadioCell) =>
 
 export default function NetworkScreen() {
   const styles = useThemedStyles(makeStyles);
+  const { theme } = useTheme();
+  const [signalHistory, setSignalHistory] = useState<SignalSample[]>([]);
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
   const [wifi, setWifi] = useState<WifiInfo | null>(null);
   const [mobile, setMobile] = useState<MobileInfo | null>(null);
@@ -117,10 +121,14 @@ export default function NetworkScreen() {
 
     const load = async () => {
       const errs: string[] = [];
+      let transport: string | undefined;
+      let wifiRssi: number | null | undefined;
+      let mobileInfo: MobileInfo | null = null;
 
       try {
         const c = await NetworkMetrics.getConnectionInfo();
         setConnection(c);
+        transport = c.transport;
         const now = Date.now();
         if (previous.current) {
           const dt = (now - previous.current.time) / 1000;
@@ -135,13 +143,16 @@ export default function NetworkScreen() {
       }
 
       try {
-        setWifi(await NetworkMetrics.getWifiInfo());
+        const w = await NetworkMetrics.getWifiInfo();
+        setWifi(w);
+        wifiRssi = w?.rssi;
       } catch (e: any) {
         errs.push('Wi-Fi : ' + errorText(e));
       }
 
       try {
-        setMobile(await NetworkMetrics.getMobileInfo());
+        mobileInfo = await NetworkMetrics.getMobileInfo();
+        setMobile(mobileInfo);
       } catch (e: any) {
         errs.push('Mobile : ' + errorText(e));
       }
@@ -157,6 +168,10 @@ export default function NetworkScreen() {
       } catch (e: any) {
         errs.push('Mesures radio : ' + errorText(e));
       }
+
+      // Signal détecté automatiquement (Wi-Fi ou mobile) pour la courbe en direct
+      const sig = detectSignal(transport, wifiRssi, mobileInfo?.networkType, mobileInfo?.signalDbm);
+      if (sig) setSignalHistory(h => [...h, { t: Date.now(), ...sig }].slice(-SIGNAL_HISTORY));
 
       setErrors(errs);
     };
@@ -241,6 +256,43 @@ export default function NetworkScreen() {
       {errors.map(err => (
         <Text key={err} style={styles.error}>{err}</Text>
       ))}
+
+      <View style={styles.card}>
+        <Text display style={styles.title}>Signal en direct</Text>
+        {signalHistory.length > 0 ? (() => {
+          const cur = signalHistory[signalHistory.length - 1];
+          const q = qualityIndex(cur.scale, cur.dbm);
+          const color = qualityColors(theme)[q];
+          const values = signalHistory.map(sm => sm.dbm);
+          return (
+            <>
+              <View style={styles.signalHead}>
+                <View>
+                  <Text display style={[styles.signalValue, { color }]}>
+                    {cur.dbm}<Text style={styles.signalUnit}> dBm</Text>
+                  </Text>
+                  <Text style={{ color, fontWeight: '600' }}>{QUALITY_NAMES[q]}</Text>
+                </View>
+                <View style={styles.signalSide}>
+                  <View style={styles.bars}>
+                    {[1, 2, 3, 4].map(b => (
+                      <View
+                        key={b}
+                        style={[styles.bar, { height: 6 + b * 6, backgroundColor: b <= signalBars(cur.scale, cur.dbm) ? color : theme.line }]}
+                      />
+                    ))}
+                  </View>
+                  <Text style={styles.small}>{SIGNAL_SCALES[cur.scale].label}</Text>
+                  <Text style={styles.small}>
+                    min {Math.min(...values)} · moy {Math.round(values.reduce((a, b) => a + b, 0) / values.length)} · max {Math.max(...values)}
+                  </Text>
+                </View>
+              </View>
+              <SignalChart samples={signalHistory} theme={theme} spanLabel={signalHistory.length >= SIGNAL_HISTORY ? 'il y a 5 min' : 'début'} />
+            </>
+          );
+        })() : <Text style={styles.small}>Recherche du signal...</Text>}
+      </View>
 
       <View style={styles.card}>
         <Text display style={styles.title}>Connexion active</Text>
@@ -435,4 +487,10 @@ const makeStyles = (t: Theme) => StyleSheet.create({
   button: { backgroundColor: t.cyan, padding: 12, borderRadius: 10, alignItems: 'center' },
   buttonDisabled: { opacity: 0.5 },
   buttonText: { color: t.onAccent, fontWeight: 'bold' },
+  signalHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 8 },
+  signalValue: { fontSize: 40, lineHeight: 44, fontWeight: 'bold' },
+  signalUnit: { fontSize: 15, color: t.muted },
+  signalSide: { alignItems: 'flex-end' },
+  bars: { flexDirection: 'row', alignItems: 'flex-end', marginBottom: 4 },
+  bar: { width: 6, borderRadius: 2, marginLeft: 3 },
 });

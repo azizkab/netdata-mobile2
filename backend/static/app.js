@@ -538,6 +538,14 @@ async function renderDevice(id) {
       </div>
     </div>
 
+    <div class="card section">
+      <div class="map-head">
+        <h2>Signal – 1 h <span class="muted" style="font:500 13px Barlow">source détectée automatiquement</span></h2>
+        <div id="signal-now" class="signal-now"></div>
+      </div>
+      <div class="chart-box"><canvas id="chart-signal"></canvas></div>
+    </div>
+
     <div class="grid-2">
       <div class="card"><h2>CPU et RAM (%) – 1 h</h2><div class="chart-box"><canvas id="chart-cpu"></canvas></div></div>
       <div class="card"><h2>Températures (°C) – 1 h</h2><div class="chart-box"><canvas id="chart-temp"></canvas></div></div>
@@ -616,6 +624,7 @@ async function renderDevice(id) {
       $('#risk-details').innerHTML = riskDetailsHtml(risk);
       renderKpis(sys[0], net[0]);
       renderCharts(sys.slice().reverse(), net.slice().reverse(), history.slice().reverse());
+      renderSignal(net.slice().reverse());
       renderMap(gps.slice().reverse(), mapEvents.slice().reverse());
       renderSignaling(events, measures[0]);
       renderTests(tests);
@@ -684,6 +693,155 @@ function renderCharts(sys, net, history) {
   lineChart('chart-risk', history.map(d => time(d.timestamp)), [
     { label: 'Score de risque', data: history.map(d => d.risk_score), ...area(danger), stepped: true, tension: 0 },
   ], { min: 0, max: 100 });
+}
+
+/* ---------- Signal : détection automatique de la source et courbe ---------- */
+
+// Seuils de qualité par technologie (Excellent / Bon / Moyen / Faible), en dBm
+const SIGNAL_SCALES = {
+  wifi: { label: 'Wi-Fi (RSSI)', steps: [-50, -60, -70] },
+  nr: { label: '5G (SS-RSRP)', steps: [-80, -90, -100] },
+  lte: { label: '4G (RSRP)', steps: [-80, -90, -100] },
+  umts: { label: '3G (RSCP)', steps: [-75, -85, -95] },
+  gsm: { label: '2G (RSSI)', steps: [-70, -85, -100] },
+};
+const QUALITY_NAMES = ['Excellent', 'Bon', 'Moyen', 'Faible'];
+const QUALITY_VARS = ['--ok', '--cyan', '--warn', '--danger'];
+const SIGNAL_Y = { min: -125, max: -35 };
+
+// Wi-Fi si c'est la connexion active, sinon le réseau mobile (mesure adaptée à la technologie)
+function detectSignal(d) {
+  if ((d.transport === 'Wi-Fi' || d.transport === 'VPN') && typeof d.wifi?.rssi === 'number') {
+    return { dbm: d.wifi.rssi, scale: 'wifi', tech: 'Wi-Fi' };
+  }
+  const m = d.mobile;
+  if (!m || typeof m.signalDbm !== 'number' || !m.networkType) return null;
+  const t = m.networkType;
+  return { dbm: m.signalDbm, scale: t === '5G SA' ? 'nr' : t === '3G' ? 'umts' : t === '2G' ? 'gsm' : 'lte', tech: t };
+}
+
+const qualityIndex = (scale, dbm) => {
+  const i = SIGNAL_SCALES[scale].steps.findIndex(v => dbm >= v);
+  return i === -1 ? 3 : i;
+};
+
+// Zones de qualité de la technologie actuelle + traits verticaux aux changements de source/technologie
+const signalPlugin = {
+  id: 'signalZones',
+  beforeDatasetsDraw(chart) {
+    const { ctx, chartArea: a, scales: { x, y } } = chart;
+    const info = chart.$signal;
+    if (!info?.current) return;
+    const colors = QUALITY_VARS.map(cssVar);
+    const bounds = [SIGNAL_Y.max, ...SIGNAL_SCALES[info.current.scale].steps, SIGNAL_Y.min];
+    ctx.save();
+    bounds.slice(0, -1).forEach((top, i) => {
+      const y1 = y.getPixelForValue(top), y2 = y.getPixelForValue(bounds[i + 1]);
+      ctx.fillStyle = alpha(colors[i], 0.07);
+      ctx.fillRect(a.left, y1, a.right - a.left, y2 - y1);
+    });
+    ctx.strokeStyle = cssVar('--violet');
+    ctx.fillStyle = cssVar('--violet');
+    ctx.setLineDash([4, 4]);
+    ctx.font = "500 11px 'Barlow', sans-serif";
+    let lastLabel = -Infinity;
+    info.changes.forEach(c => {
+      const px = x.getPixelForValue(c.index);
+      ctx.beginPath();
+      ctx.moveTo(px, a.top);
+      ctx.lineTo(px, a.bottom);
+      ctx.stroke();
+      // Texte seulement s'il ne chevauche pas le précédent (écran étroit : nouvelle technologie seule)
+      const text = a.right - a.left < 500 ? c.to : c.label;
+      if (px - lastLabel > ctx.measureText(text).width + 10) {
+        ctx.fillText(text, px + 4, a.top + 12);
+        lastLabel = px;
+      }
+    });
+    ctx.restore();
+  },
+};
+
+function renderSignal(net) {
+  const samples = net.map(d => ({ t: d.timestamp, sig: detectSignal(d) }));
+  const valid = samples.filter(s => s.sig);
+  const current = valid.length ? valid[valid.length - 1].sig : null;
+  const colors = QUALITY_VARS.map(cssVar);
+
+  if (current) {
+    const q = qualityIndex(current.scale, current.dbm);
+    const values = valid.map(s => s.sig.dbm);
+    const bars = [1, 2, 3, 4].map(b => `<span style="${b <= 4 - q ? `background:${colors[q]}` : ''}"></span>`).join('');
+    $('#signal-now').innerHTML = `
+      <span class="bars" data-level="0" style="height:22px">${bars}</span>
+      <span class="num" style="font-size:26px;font-weight:700;color:${colors[q]}">${current.dbm}<small class="muted" style="font-size:13px"> dBm</small></span>
+      <span><b style="color:${colors[q]}">${QUALITY_NAMES[q]}</b><br><span class="muted">${esc(SIGNAL_SCALES[current.scale].label)}</span></span>
+      <span class="muted">min ${Math.min(...values)}<br>max ${Math.max(...values)}</span>`;
+  } else {
+    $('#signal-now').innerHTML = '<span class="muted">Aucune mesure de signal sur la dernière heure</span>';
+  }
+
+  // Changements de source ou de technologie entre deux mesures
+  const changes = [];
+  let prev = null;
+  samples.forEach((s, i) => {
+    if (!s.sig) return;
+    if (prev && (prev.scale !== s.sig.scale || prev.tech !== s.sig.tech)) changes.push({ index: i, label: `${prev.tech} → ${s.sig.tech}`, to: s.sig.tech });
+    prev = s.sig;
+  });
+
+  const data = {
+    labels: samples.map(s => time(s.t)),
+    datasets: [{
+      label: 'Signal (dBm)',
+      data: samples.map(s => (s.sig ? s.sig.dbm : null)),
+      borderWidth: 2.5,
+      pointRadius: 0,
+      tension: 0.25,
+      spanGaps: false,
+      // Couleur de chaque segment selon la qualité de la mesure (seuils de sa technologie)
+      segment: { borderColor: c => colors[qualityIndex(samples[c.p1DataIndex].sig?.scale ?? 'lte', c.p1.parsed.y)] },
+      borderColor: cssVar('--cyan'),
+    }],
+  };
+
+  Chart.defaults.color = cssVar('--muted');
+  Chart.defaults.borderColor = alpha(cssVar('--line'), 0.6);
+  Chart.defaults.font.family = "'Barlow', sans-serif";
+  if (charts['chart-signal']) {
+    charts['chart-signal'].$signal = { current, changes, samples };
+    charts['chart-signal'].data = data;
+    charts['chart-signal'].update('none');
+    return;
+  }
+  const chart = new Chart(document.getElementById('chart-signal'), {
+    type: 'line',
+    data,
+    plugins: [signalPlugin],
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: { min: SIGNAL_Y.min, max: SIGNAL_Y.max, afterBuildTicks: axis => { axis.ticks = [-120, -100, -80, -60, -40].map(value => ({ value })); }, ticks: { callback: v => `${v} dBm` } },
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: c => {
+              const sig = c.chart.$signal.samples[c.dataIndex]?.sig;
+              return sig ? `${sig.dbm} dBm, ${QUALITY_NAMES[qualityIndex(sig.scale, sig.dbm)]} (${SIGNAL_SCALES[sig.scale].label})` : 'pas de mesure';
+            },
+          },
+        },
+      },
+    },
+  });
+  chart.$signal = { current, changes, samples };
+  charts['chart-signal'] = chart;
 }
 
 /* ---------- Carte d'un téléphone (module partagé map-core.js) ---------- */

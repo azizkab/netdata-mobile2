@@ -31,6 +31,7 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./releases:/srv/releases:ro                 # APK servi directement par Caddy
       - caddy_data:/data                            # certificats HTTPS
       - caddy_config:/config
     depends_on:

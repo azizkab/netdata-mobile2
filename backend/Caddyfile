@@ -7,7 +7,18 @@
 	# le téléchargement et masque sa taille (le téléphone ne voit pas la progression)
 	@compressible not path /install/*
 	encode @compressible gzip
-	reverse_proxy backend:5000
+
+	# APK servi directement par Caddy (plus rapide que Flask, reprise du téléchargement possible)
+	handle /install/netdata.apk {
+		root * /srv/releases
+		rewrite * /netdata.apk
+		header Content-Type application/vnd.android.package-archive
+		header Content-Disposition "attachment; filename=netdata.apk"
+		header Cache-Control no-cache
+		file_server
+	}
+
+	handle {
+		reverse_proxy backend:5000
+	}
 }
-
-
