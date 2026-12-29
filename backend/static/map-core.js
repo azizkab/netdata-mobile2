@@ -113,22 +113,47 @@
 
   /* ---------- Styles (injectés une seule fois) ---------- */
 
+  // Thème clair par défaut ; la classe nm-dark (thème sombre) change les couleurs
   var CSS = [
-    '.nm-box { background: #fff; color: #222; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.3); font: 12px/18px sans-serif; padding: 6px 8px; }',
+    '.nm-box { background: #fff; color: #0C1A33; border: 1px solid #D3DDEE; border-radius: 10px; box-shadow: 0 1px 4px rgba(12,26,51,.12);',
+    '  font: 12px/18px Barlow, system-ui, sans-serif; padding: 6px 8px; }',
     '.nm-box i { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }',
+    '.nm-box b { font-family: "Chakra Petch", Barlow, sans-serif; font-weight: 600; }',
     '.nm-tools { display: flex; flex-wrap: wrap; gap: 4px; max-width: 230px; justify-content: flex-end; padding: 4px; }',
-    '.nm-tools button, .nm-replay button { border: 1px solid #c8d3e0; background: #fff; color: #1e5aa0; border-radius: 12px; padding: 3px 8px; font: 12px sans-serif; cursor: pointer; }',
-    '.nm-tools button.on { background: #1e5aa0; color: #fff; border-color: #1e5aa0; }',
+    '.nm-tools button, .nm-replay button { border: 1px solid #D3DDEE; background: #fff; color: #0A93AA; border-radius: 12px; padding: 3px 9px;',
+    '  font: 500 12px Barlow, system-ui, sans-serif; cursor: pointer; }',
+    '.nm-tools button.on { background: #0A93AA; color: #fff; border-color: #0A93AA; }',
     '.nm-tools button:disabled { opacity: .4; cursor: default; }',
     '.nm-replay { display: none; align-items: center; gap: 6px; padding: 4px 6px; }',
-    '.nm-replay input { width: 120px; }',
-    '.nm-legend { max-width: 200px; }',
+    '.nm-replay input { width: 120px; accent-color: #0A93AA; }',
+    '.nm-legend { max-width: 210px; }',
     '.nm-popup td { padding: 1px 6px 1px 0; font-size: 12px; vertical-align: top; }',
-    '.nm-popup td:first-child { color: #666; }',
+    '.nm-popup td:first-child { color: #5B6C8E; }',
     '.nm-icon span { display: block; width: 20px; height: 20px; border-radius: 50%; border: 2px solid #fff; box-sizing: border-box; color: #fff;',
     '  font: bold 10px/16px sans-serif; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,.5); }',
-    '.nm-alert span { border-radius: 4px; font-size: 12px; }'
+    '.nm-alert span { border-radius: 5px; font-size: 12px; }',
+    '.nm-here span { display: block; width: 16px; height: 16px; border-radius: 50%; background: #0A93AA; border: 3px solid #fff;',
+    '  box-shadow: 0 0 0 6px rgba(10,147,170,.25); box-sizing: border-box; }',
+    '.nm-dark .nm-box { background: #0F1B2E; color: #E4EDFB; border-color: #213657; box-shadow: 0 2px 10px rgba(0,0,0,.45); }',
+    '.nm-dark .nm-tools button, .nm-dark .nm-replay button { background: #0F1B2E; border-color: #213657; color: #3DDCEB; }',
+    '.nm-dark .nm-tools button.on { background: rgba(61,220,235,.16); border-color: rgba(61,220,235,.6); color: #3DDCEB; box-shadow: 0 0 12px rgba(61,220,235,.2); }',
+    '.nm-dark .nm-replay input { accent-color: #3DDCEB; }',
+    '.nm-dark .nm-popup td:first-child { color: #8699BB; }',
+    '.nm-dark .nm-icon span { border-color: #08111F; }',
+    '.nm-dark .nm-here span { background: #3DDCEB; border-color: #08111F; box-shadow: 0 0 0 6px rgba(61,220,235,.22), 0 0 14px #3DDCEB; }',
+    '.nm-dark .leaflet-popup-content-wrapper, .nm-dark .leaflet-popup-tip { background: #0F1B2E; color: #E4EDFB; border: 1px solid #213657; }',
+    '.nm-dark .leaflet-popup-close-button { color: #8699BB; }',
+    '.nm-dark .leaflet-bar a { background: #0F1B2E; color: #E4EDFB; border-color: #213657; }',
+    '.nm-dark .leaflet-control-attribution { background: rgba(8,17,31,.7); color: #8699BB; }',
+    '.nm-dark .leaflet-control-attribution a { color: #3DDCEB; }',
+    '.nm-dark.leaflet-container { background: #08111F; }',
+    '.nm-dark .leaflet-tile-pane { filter: invert(100%) hue-rotate(195deg) brightness(.85) contrast(.9) saturate(.6); }'
   ].join('\n');
+
+  // Fond de carte OpenStreetMap (sans clé). En thème sombre, il est assombri par un filtre CSS (classe nm-dark)
+  function tiles() {
+    return L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' });
+  }
 
   function injectCss() {
     if (document.getElementById('nm-css')) return;
@@ -136,6 +161,12 @@
     style.id = 'nm-css';
     style.textContent = CSS;
     document.head.appendChild(style);
+  }
+
+  // Applique le thème de la carte à un élément (styles injectés + classe nm-dark)
+  function prepare(element, dark) {
+    injectCss();
+    if (dark) element.classList.add('nm-dark');
   }
 
   function control(map, position, className, html) {
@@ -153,13 +184,15 @@
 
   /* ---------- Carte ---------- */
 
-  // options : { follow: true pour suivre la position par défaut }
+  // options : { follow: suivre la position par défaut, dark: thème sombre (par défaut : thème de la page) }
   function create(element, options) {
     options = options || {};
-    injectCss();
+    var dark = options.dark !== undefined ? !!options.dark : document.documentElement.getAttribute('data-theme') !== 'light';
+    prepare(element, dark);
+    var dotBorder = dark ? '#08111F' : '#fff';
 
     var map = L.map(element, { preferCanvas: true }).setView([46.6, 2.4], 5);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
+    tiles(dark).addTo(map);
 
     var points = [];
     var events = [];
@@ -170,7 +203,7 @@
     var catIndex = {};
     var overlays = [];     // marqueurs d'événements et d'alertes : { t, marker }
 
-    var track = L.polyline([], { color: '#7f8c8d', weight: 3, opacity: 0.6 }).addTo(map);
+    var track = L.polyline([], { color: dark ? '#4B6A95' : '#7f8c8d', weight: 3, opacity: 0.6 }).addTo(map);
     var dots = L.layerGroup().addTo(map);
     var overlayLayer = L.layerGroup().addTo(map);
     var heat = L.heatLayer ? L.heatLayer([], {
@@ -280,7 +313,7 @@
     }
 
     function addDot(p) {
-      L.circleMarker([p.latitude, p.longitude], { radius: 5, weight: 1, color: '#fff', fillColor: colorOf(p), fillOpacity: 0.9 })
+      L.circleMarker([p.latitude, p.longitude], { radius: 5, weight: 1, color: dotBorder, fillColor: colorOf(p), fillOpacity: 0.9 })
         .bindPopup(popup(p)).addTo(dots);
     }
 
@@ -290,7 +323,7 @@
         return;
       }
       var ll = [p.latitude, p.longitude];
-      if (!current) current = L.marker(ll).addTo(map);
+      if (!current) current = L.marker(ll, { icon: L.divIcon({ className: 'nm-here', html: '<span></span>', iconSize: [16, 16] }), zIndexOffset: 2000 }).addTo(map);
       else current.setLatLng(ll);
       current.bindPopup(popup(p));
     }
@@ -587,5 +620,5 @@
     };
   }
 
-  window.NetMap = { create: create, METRICS: METRICS, PALETTE: PALETTE, esc: esc };
+  window.NetMap = { create: create, tiles: tiles, prepare: prepare, METRICS: METRICS, PALETTE: PALETTE, esc: esc };
 })();

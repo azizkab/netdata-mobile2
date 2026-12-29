@@ -4,22 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NetData Supervision</title>
+  <script>
+    // Thème choisi (sombre par défaut), appliqué avant l'affichage pour éviter un flash
+    try { document.documentElement.dataset.theme = localStorage.getItem('theme') || 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+  </script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header id="topbar" class="hidden">
-    <div class="brand">NetData <span>Supervision</span></div>
-    <nav>
-      <a href="#/devices" data-nav="devices">Téléphones</a>
-      <a href="#/alerts" data-nav="alerts">Alertes</a>
-      <a href="#/map" data-nav="map">Carte</a>
-      <a href="#/install" data-nav="install">Installer l'app</a>
-      <button id="logout" class="link-button">Déconnexion</button>
-    </nav>
-  </header>
+  <div class="shell">
+    <aside id="topbar" class="rail hidden">
+      <div class="brand"><span class="bars" data-level="4"><span></span><span></span><span></span><span></span></span>NetData</div>
+      <nav class="nav">
+        <a href="#/devices" data-nav="devices"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>Téléphones</a>
+        <a href="#/map" data-nav="map"><svg viewBox="0 0 24 24"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/></svg>Carte</a>
+        <a href="#/alerts" data-nav="alerts"><svg viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/></svg>Alertes<span class="count hidden" id="alert-count"></span></a>
+        <a href="#/install" data-nav="install"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg>Installer l'app</a>
+      </nav>
+      <div class="rail-foot">
+        <div class="theme-switch" role="group" aria-label="Thème">
+          <button type="button" data-theme-choice="dark">Sombre</button>
+          <button type="button" data-theme-choice="light">Clair</button>
+        </div>
+        <button id="logout" class="btn">Se déconnecter</button>
+      </div>
+    </aside>
 
-  <main id="app"></main>
+    <main id="app"></main>
+  </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>

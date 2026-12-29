@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { View, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 import { GpsPoint, onGpsPoint } from '../services/collector';
 import { getSampled, getRecent } from '../database/db';
 import { SignalingEvent } from '../native/SignalingMonitor';
 import MAP_CORE from '../map/mapCore';
+import { Text, Theme, useTheme, useThemedStyles } from '../ui/theme';
 
 const MAX_POINTS = 2000;
 const MAX_EVENTS = 500;
@@ -32,7 +33,7 @@ const PERIODS = [
 ];
 
 // Page de la carte : le code commun avec le dashboard (MAP_CORE) est généré depuis backend/static/map-core.js
-const LEAFLET_HTML = `<!DOCTYPE html>
+const buildHtml = (dark: boolean, background: string) => `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
@@ -40,13 +41,13 @@ const LEAFLET_HTML = `<!DOCTYPE html>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
-  <style>html, body, #map { height: 100%; margin: 0; padding: 0; }</style>
+  <style>html, body, #map { height: 100%; margin: 0; padding: 0; background: ${background}; }</style>
 </head>
 <body>
   <div id="map"></div>
   <script>${MAP_CORE}</script>
   <script>
-    var netmap = NetMap.create(document.getElementById('map'), { follow: true });
+    var netmap = NetMap.create(document.getElementById('map'), { follow: true, dark: ${dark} });
 
     // Messages envoyés par l'app React Native (postMessage)
     document.addEventListener('message', function (event) {
@@ -65,6 +66,9 @@ const LEAFLET_HTML = `<!DOCTYPE html>
 const show = (v: number | null, unit: string, digits = 0) => (v === null ? 'N/A' : v.toFixed(digits) + unit);
 
 export default function MapScreen() {
+  const { theme } = useTheme();
+  const styles = useThemedStyles(makeStyles);
+  const html = useMemo(() => buildHtml(theme.name === 'dark', theme.bg), [theme]);
   const webViewRef = useRef<WebView>(null);
   const mapReady = useRef(false);
   const metricRef = useRef('technology');
@@ -146,7 +150,7 @@ export default function MapScreen() {
         {error && <Text style={styles.error}>{error}</Text>}
         {last ? (
           <>
-            <Text>Lat : {last.latitude.toFixed(6)} · Lon : {last.longitude.toFixed(6)}</Text>
+            <Text style={styles.muted}>Lat : {last.latitude.toFixed(6)} · Lon : {last.longitude.toFixed(6)}</Text>
             <Text>
               Altitude : {show(last.altitude, ' m')} · Vitesse :{' '}
               {last.speed !== null ? (last.speed * 3.6).toFixed(1) + ' km/h' : 'N/A'} · Cap : {show(last.bearing, '°')}
@@ -186,7 +190,7 @@ export default function MapScreen() {
       </View>
       <WebView
         ref={webViewRef}
-        source={{ html: LEAFLET_HTML }}
+        source={{ html }}
         originWhitelist={['*']}
         onMessage={onMessage}
         style={styles.map}
@@ -195,15 +199,16 @@ export default function MapScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1 },
-  panel: { backgroundColor: '#fff', padding: 12, elevation: 2 },
-  error: { color: 'red', marginBottom: 4 },
+const makeStyles = (t: Theme) => StyleSheet.create({
+  container: { flex: 1, backgroundColor: t.bg },
+  panel: { backgroundColor: t.surface, padding: 12, borderBottomWidth: 1, borderBottomColor: t.line },
+  muted: { color: t.muted, fontSize: 13 },
+  error: { color: t.danger, marginBottom: 4 },
   chips: { marginTop: 8 },
   periods: { flexDirection: 'row', marginTop: 6 },
-  chip: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, backgroundColor: '#eef3f9', marginRight: 6 },
-  chipActive: { backgroundColor: '#1e5aa0' },
-  chipText: { color: '#1e5aa0', fontSize: 13 },
-  chipTextActive: { color: '#fff' },
-  map: { flex: 1 },
+  chip: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, backgroundColor: t.raised, borderWidth: 1, borderColor: t.line, marginRight: 6 },
+  chipActive: { backgroundColor: t.cyan + '2A', borderColor: t.cyan + '99' },
+  chipText: { color: t.muted, fontSize: 13 },
+  chipTextActive: { color: t.cyan },
+  map: { flex: 1, backgroundColor: t.bg },
 });

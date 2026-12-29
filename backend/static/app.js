@@ -15,12 +15,16 @@ let mapPeriod = 3600 * 1000;
 let fleetPeriod = 3600 * 1000;     // carte de tous les téléphones
 const fleetHidden = new Set();
 
-const CLASS_COLORS = {
-  'Normal': '#27ae60',
-  'Anomalie réseau': '#f39c12',
-  'Menace potentielle': '#e67e22',
-  'Menace confirmée': '#c0392b',
+// Couleurs des classes de risque : variables CSS du thème (sombre ou clair)
+const CLASS_VARS = {
+  'Normal': '--ok',
+  'Anomalie réseau': '--warn',
+  'Menace potentielle': '--threat',
+  'Menace confirmée': '--danger',
 };
+const RISK_LEVELS = { 'Normal': 0, 'Anomalie réseau': 1, 'Menace potentielle': 2, 'Menace confirmée': 3 };
+const LANE_BUCKETS = 48;            // couloirs de risque : 48 cases de 30 min sur 24 h
+const LANES_REFRESH_MS = 60000;
 
 /* ---------- Utilitaires ---------- */
 
@@ -29,8 +33,22 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const n = (v, digits = 1, unit = '') => (v === null || v === undefined || Number.isNaN(Number(v)) ? 'N/A' : `${Number(v).toFixed(digits)}${unit}`);
 const time = ms => new Date(ms).toLocaleTimeString('fr-FR');
 const dateTime = v => (v ? new Date(v).toLocaleString('fr-FR') : 'jamais');
-const classColor = c => CLASS_COLORS[c] || '#7f8c8d';
-const barColor = v => (v < 30 ? '#27ae60' : v < 55 ? '#f39c12' : v < 75 ? '#e67e22' : '#c0392b');
+const classColor = c => `var(${CLASS_VARS[c] || '--muted'})`;
+const barColor = v => `var(${v < 30 ? '--ok' : v < 55 ? '--warn' : v < 75 ? '--threat' : '--danger'})`;
+// Valeur réelle d'une variable CSS (pour Chart.js, qui ne comprend pas var())
+const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const alpha = (hex, a) => {
+  const v = parseInt(hex.replace('#', ''), 16);
+  return `rgba(${(v >> 16) & 255}, ${(v >> 8) & 255}, ${v & 255}, ${a})`;
+};
+const ago = v => {
+  if (!v) return 'jamais';
+  const s = Math.max(0, Math.round((Date.now() - new Date(v).getTime()) / 1000));
+  if (s < 60) return `il y a ${s} s`;
+  if (s < 3600) return `il y a ${Math.round(s / 60)} min`;
+  if (s < 86400) return `il y a ${Math.round(s / 3600)} h`;
+  return `il y a ${Math.round(s / 86400)} j`;
+};
 const view = html => { $('#app').innerHTML = html; };
 const qs = params => new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null)).toString();
 
@@ -92,6 +110,7 @@ function cleanup() {
   Object.values(charts).forEach(c => c.destroy());
   charts = {};
   if (map) {
+    map.stop();   // arrête un déplacement en cours (sinon erreur Leaflet si on change de page pendant l'animation)
     map.remove();
     map = null;
     mapLayer = null;
@@ -116,13 +135,31 @@ function route() {
 window.addEventListener('hashchange', route);
 $('#logout').addEventListener('click', logout);
 
+/* ---------- Thème sombre / clair ---------- */
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem('theme', theme);
+  } catch (e) {
+    // stockage indisponible : le thème reste valable pour cette page
+  }
+  document.querySelectorAll('[data-theme-choice]').forEach(b => b.classList.toggle('on', b.dataset.themeChoice === theme));
+}
+
+document.querySelectorAll('[data-theme-choice]').forEach(b => b.addEventListener('click', () => {
+  applyTheme(b.dataset.themeChoice);
+  route();   // redessine graphiques et carte avec les couleurs du thème
+}));
+applyTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+
 /* ---------- Connexion ---------- */
 
 function renderLogin() {
   view(`
     <div class="card login">
-      <h1>NetData Supervision</h1>
-      <p class="muted">Connexion administrateur</p>
+      <div class="brand"><span class="bars" data-level="4"><span></span><span></span><span></span><span></span></span>NetData</div>
+      <p class="muted">Supervision des téléphones : connexion administrateur</p>
       <form id="login-form">
         <input name="username" placeholder="Utilisateur" value="admin" autocomplete="username" required>
         <input name="password" type="password" placeholder="Mot de passe" autocomplete="current-password" required>
@@ -152,53 +189,106 @@ function renderLogin() {
 
 /* ---------- Liste des téléphones ---------- */
 
-function deviceCard(d) {
+// Niveau de risque maximal par case de 30 min sur 24 h (null : pas d'analyse)
+function laneLevels(predictions) {
+  const start = Date.now() - 86400 * 1000;
+  const levels = new Array(LANE_BUCKETS).fill(null);
+  predictions.forEach(p => {
+    const i = Math.floor((p.timestamp - start) / (86400 * 1000 / LANE_BUCKETS));
+    const level = RISK_LEVELS[p.risk_class];
+    if (i >= 0 && i < LANE_BUCKETS && level !== undefined) levels[i] = Math.max(levels[i] ?? 0, level);
+  });
+  return levels;
+}
+
+function signalLevel(dbm) {
+  if (dbm === null || dbm === undefined) return 0;
+  return dbm >= -85 ? 4 : dbm >= -95 ? 3 : dbm >= -105 ? 2 : 1;
+}
+
+function laneRow(d, predictions) {
   const online = d.last_sync && Date.now() - new Date(d.last_sync).getTime() < ONLINE_MS;
   const risk = d.risk;
-  const model = [d.info?.manufacturer, d.info?.model].filter(Boolean).join(' ');
+  const levels = predictions ? laneLevels(predictions) : new Array(LANE_BUCKETS).fill(null);
+  const net = d.revoked ? 'Révoqué' : online ? 'En ligne' : `Hors ligne, ${ago(d.last_sync)}`;
+  const mobile = d.last_network;
   return `
-    <div class="card device-card ${d.revoked ? 'revoked' : ''}" data-id="${esc(d._id)}">
-      <div class="head">
-        <div>
-          <div class="name">${esc(d.name || d._id)}</div>
-          <div class="muted">${esc(model)} · Android ${esc(d.info?.android_version ?? '?')}</div>
-        </div>
-        ${risk ? `<div class="score" style="color:${classColor(risk.risk_class)}">${Math.round(risk.risk_score)}</div>` : ''}
+    <div class="lane-row lane ${d.revoked ? 'revoked' : ''}" data-id="${esc(d._id)}">
+      <div class="who">
+        <b>${esc(d.name || d._id)}</b>
+        <small><span class="dot ${online && !d.revoked ? 'on' : 'off'}"></span>${esc(net)}
+          ${mobile ? `<span class="bars" data-level="${signalLevel(mobile.signal_dbm)}"><span></span><span></span><span></span><span></span></span>${esc(mobile.networkType ?? '')}` : ''}</small>
       </div>
-      <div>
-        ${d.revoked
-          ? '<span class="badge" style="background:#7f8c8d">Révoqué</span>'
-          : `<span class="dot" style="background:${online ? '#27ae60' : '#bdc3c7'}"></span>${online ? 'En ligne' : 'Hors ligne'}`}
-        ${risk && !d.revoked ? ` · <span class="badge" style="background:${classColor(risk.risk_class)}">${esc(risk.risk_class)}</span>` : ''}
+      <div class="strip-cell"><div class="strip">${levels.map(l => `<i class="${l === null ? 'none' : `l${l}`}"></i>`).join('')}</div></div>
+      <div class="score">
+        ${risk && !d.revoked
+          ? `<span class="num" style="color:${classColor(risk.risk_class)}">${Math.round(risk.risk_score)}</span><small>${esc(risk.risk_class)}</small>`
+          : '<span class="num muted">–</span><small>aucune analyse</small>'}
       </div>
-      <div class="muted">Dernière synchronisation : ${dateTime(d.last_sync)}</div>
-      ${risk && risk.alerts?.length ? `<div class="alert-item">${esc(risk.alerts[0])}${risk.alerts.length > 1 ? ` (+${risk.alerts.length - 1})` : ''}</div>` : ''}
-      <div class="actions no-print">
-        <button class="secondary" data-action="rename">Renommer</button>
-        ${d.revoked ? '' : '<button class="danger" data-action="revoke">Révoquer</button>'}
+      <div class="lane-actions no-print">
+        <button class="secondary small" data-action="rename">Renommer</button>
+        ${d.revoked ? '' : '<button class="danger small" data-action="revoke">Révoquer</button>'}
       </div>
     </div>`;
+}
+
+function alertsHtml(rows, names) {
+  return rows.length
+    ? rows.map(p => `
+        <div class="alert-row">
+          <span class="mark" style="background:${classColor(p.risk_class)}"></span>
+          <div><time>${esc(new Date(p.timestamp).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }))}</time>
+            <b>${esc(names[p.device_id] ?? p.device_id)}</b>
+            <p>${esc(p.alerts?.[0] ?? p.risk_class)}${p.alerts?.length > 1 ? ` (+${p.alerts.length - 1})` : ''}</p></div>
+        </div>`).join('')
+    : '<div class="muted">Aucune alerte sur les dernières 24 h</div>';
 }
 
 async function renderDevices() {
   view(`
     <div class="toolbar">
-      <h1>Téléphones</h1>
-      <div class="pairing no-print" style="margin:0">
+      <div>
+        <h1>Téléphones supervisés</h1>
+        <div class="muted" id="fleet-sub">Chargement...</div>
+      </div>
+      <div class="pairing no-print">
         <input id="pair-name" placeholder="Nom du téléphone (optionnel)" maxlength="60">
-        <button class="primary" id="add-device">+ Ajouter un téléphone</button>
+        <button class="primary" id="add-device">Associer un téléphone</button>
       </div>
     </div>
     <div id="pairing-result"></div>
     <div id="error" class="error"></div>
-    <div id="device-list" class="grid">Chargement...</div>`);
+    <div class="fleet">
+      <section class="card lanes">
+        <div class="lane-row lanes-head"><span>Téléphone</span>
+          <div class="hours"><span>il y a 24 h</span><span>18 h</span><span>12 h</span><span>6 h</span><span>maintenant</span></div>
+          <span style="text-align:right">Risque</span><span></span></div>
+        <div id="device-list"></div>
+        <div class="lanes-legend">
+          <span><i class="l0" style="background:color-mix(in srgb, var(--ok) 32%, transparent)"></i>Normal</span>
+          <span><i style="background:var(--warn)"></i>Anomalie réseau</span>
+          <span><i style="background:var(--threat)"></i>Menace potentielle</span>
+          <span><i style="background:var(--danger)"></i>Menace confirmée</span>
+          <span><i style="background:repeating-linear-gradient(45deg, var(--line) 0 3px, transparent 3px 6px)"></i>Pas d'analyse</span>
+        </div>
+      </section>
+      <aside class="card">
+        <div class="summary">
+          <div><span class="num" id="sum-online">–</span><small>en ligne</small></div>
+          <div><span class="num" id="sum-alert" style="color:var(--danger)">–</span><small>en alerte</small></div>
+          <div><span class="num" id="sum-minutes">–</span><small>min en alerte (24 h)</small></div>
+        </div>
+        <h2>Dernières alertes</h2>
+        <div id="recent-alerts" class="muted">Chargement...</div>
+      </aside>
+    </div>`);
 
   $('#add-device').addEventListener('click', createPairingCode);
 
   $('#device-list').addEventListener('click', async e => {
-    const card = e.target.closest('.device-card');
-    if (!card) return;
-    const id = card.dataset.id;
+    const row = e.target.closest('.lane');
+    if (!row) return;
+    const id = row.dataset.id;
     const action = e.target.closest('button')?.dataset.action;
     try {
       if (action === 'rename') {
@@ -218,10 +308,57 @@ async function renderDevices() {
     }
   });
 
+  let history = {};      // analyses des 24 dernières heures, par téléphone
+  let lastNetwork = {};  // dernier point GPS (réseau et signal), par téléphone
+  let historyAt = 0;
+
   const load = async () => {
     try {
       const devices = await api('/api/devices');
-      $('#device-list').innerHTML = devices.length ? devices.map(deviceCard).join('') : '<p>Aucun téléphone associé. Clique sur « Ajouter un téléphone ».</p>';
+      if (Date.now() - historyAt > LANES_REFRESH_MS) {
+        const since = Date.now() - 86400 * 1000;
+        const [risks, points] = await Promise.all([
+          Promise.all(devices.map(d => api(`/api/data/ml_predictions?${qs({ device_id: d._id, kind: 'risk', since, limit: 2000, fields: 'device_id,timestamp,risk_class,risk_score,alerts' })}`).catch(() => []))),
+          Promise.all(devices.map(d => api(`/api/data/gps_metrics?${qs({ device_id: d._id, limit: 1, fields: 'networkType,signal_dbm' })}`).catch(() => []))),
+        ]);
+        history = {};
+        lastNetwork = {};
+        devices.forEach((d, i) => {
+          history[d._id] = risks[i].slice().reverse();
+          lastNetwork[d._id] = points[i][0];
+        });
+        historyAt = Date.now();
+      }
+
+      devices.forEach(d => { d.last_network = lastNetwork[d._id]; });
+      $('#device-list').innerHTML = devices.length
+        ? devices.map(d => laneRow(d, history[d._id])).join('')
+        : '<div class="lane-row"><span class="muted">Aucun téléphone associé. Clique sur « Associer un téléphone ».</span></div>';
+
+      const active = devices.filter(d => !d.revoked);
+      const online = active.filter(d => d.last_sync && Date.now() - new Date(d.last_sync).getTime() < ONLINE_MS);
+      const inAlert = active.filter(d => d.risk && d.risk.risk_class !== 'Normal');
+      const all = Object.values(history).flat().filter(p => p.risk_class && p.risk_class !== 'Normal');
+      $('#fleet-sub').textContent = `${active.length} téléphone(s) associé(s), ${online.length} synchronisé(s) il y a moins de 2 minutes`;
+      $('#sum-online').textContent = online.length;
+      $('#sum-alert').textContent = inAlert.length;
+      $('#sum-minutes').textContent = all.length;
+      const count = $('#alert-count');
+      count.textContent = inAlert.length;
+      count.classList.toggle('hidden', inAlert.length === 0);
+
+      const names = Object.fromEntries(devices.map(d => [d._id, d.name || d._id]));
+      // Une alerte par épisode : même téléphone et même texte regroupés tant qu'il y a moins de 30 min d'écart
+      const last = {};
+      const recent = all.filter(p => p.alerts?.length).sort((a, b) => a.timestamp - b.timestamp)
+        .filter(p => {
+          const prev = last[p.device_id];
+          last[p.device_id] = p;
+          return !prev || prev.alerts[0] !== p.alerts[0] || p.timestamp - prev.timestamp > 30 * 60000;
+        })
+        .reverse()
+        .slice(0, 6);
+      $('#recent-alerts').innerHTML = alertsHtml(recent, names);
       $('#error').textContent = '';
     } catch (err) {
       $('#error').textContent = err.message;
@@ -236,7 +373,7 @@ async function createPairingCode() {
     const res = await api('/api/pairing/code', { method: 'POST', body: JSON.stringify({ name: $('#pair-name').value }) });
     const expires = Date.now() + res.expires_in * 1000;
     $('#pairing-result').innerHTML = `
-      <div class="card section">
+      <div class="card section" style="box-shadow:0 0 0 1px color-mix(in srgb, var(--cyan) 35%, transparent), 0 0 30px color-mix(in srgb, var(--cyan) 10%, transparent)">
         <h2>Code d'association</h2>
         <div class="pairing">
           <div class="pairing-code">${esc(res.code)}</div>
@@ -262,6 +399,9 @@ async function createPairingCode() {
 /* ---------- Graphiques ---------- */
 
 function lineChart(id, labels, datasets, yOptions = {}) {
+  Chart.defaults.color = cssVar('--muted');
+  Chart.defaults.borderColor = alpha(cssVar('--line'), 0.6);
+  Chart.defaults.font.family = "'Barlow', sans-serif";
   const data = { labels, datasets: datasets.map(ds => ({ pointRadius: 0, borderWidth: 2, tension: 0.3, ...ds })) };
   if (charts[id]) {
     charts[id].data = data;
@@ -277,7 +417,7 @@ function lineChart(id, labels, datasets, yOptions = {}) {
       animation: false,
       interaction: { mode: 'index', intersect: false },
       scales: { x: { ticks: { maxTicksLimit: 8 } }, y: yOptions },
-      plugins: { legend: { position: 'bottom' } },
+      plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, boxHeight: 3 } } },
     },
   });
 }
@@ -304,46 +444,59 @@ function testText(t) {
   return [t.kind === 'download' ? 'Débit descendant' : 'Débit montant', n(t.mbps, 2, ' Mbit/s')];
 }
 
+function gaugeSvg(score) {
+  const length = Math.PI * 90;   // demi-cercle de rayon 90
+  const offset = length * (1 - Math.min(100, Math.max(0, score)) / 100);
+  return `<svg viewBox="0 0 220 130" width="220" height="130" aria-hidden="true">
+    <defs><linearGradient id="gauge-grad" x1="0" x2="1">
+      <stop offset="0" stop-color="var(--ok)"/><stop offset=".45" stop-color="var(--warn)"/>
+      <stop offset=".7" stop-color="var(--threat)"/><stop offset="1" stop-color="var(--danger)"/></linearGradient></defs>
+    <path d="M20 120 A90 90 0 0 1 200 120" fill="none" stroke="var(--raised)" stroke-width="14" stroke-linecap="round"/>
+    <path d="M20 120 A90 90 0 0 1 200 120" fill="none" stroke="url(#gauge-grad)" stroke-width="14" stroke-linecap="round"
+      stroke-dasharray="${length.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>
+  </svg>`;
+}
+
 function riskHtml(risk) {
-  if (!risk) return '<div class="card">Aucune analyse disponible pour ce téléphone.</div>';
-  const components = [['ml', 'Machine Learning', '30 %'], ['behavioral', 'Analyse comportementale', '30 %'], ['url', 'Réputation des domaines', '20 %'], ['mobile', 'Métriques mobiles', '20 %']];
+  if (!risk) return '<div class="card risk-gauge"><h2>Score de risque</h2><div class="muted">Aucune analyse disponible pour ce téléphone.</div></div>';
+  const color = classColor(risk.risk_class);
+  const components = [['ml', 'Modèle ML (30 %)'], ['behavioral', 'Comportement (30 %)'], ['url', 'Domaines (20 %)'], ['mobile', 'Réseau mobile (20 %)']];
   return `
-    <div class="grid-3">
-      <div class="risk-box" style="background:${classColor(risk.risk_class)}">
-        <div class="value">${Math.round(risk.risk_score)}</div>
-        <div>/ 100</div>
-        <div class="class">${esc(risk.risk_class)}</div>
-        <div class="muted" style="color:#fff">Analyse du ${dateTime(risk.timestamp)}</div>
-      </div>
-      <div class="card">
-        <h2>Composantes du score</h2>
-        ${components.map(([k, label, w]) => {
+    <div class="card risk-gauge">
+      <div class="gauge">${gaugeSvg(risk.risk_score)}
+        <div class="value" style="color:${color};text-shadow:0 0 24px color-mix(in srgb, ${color} 45%, transparent)">${Math.round(risk.risk_score)}</div></div>
+      <div class="class" style="color:${color}">${esc(risk.risk_class)}</div>
+      <div class="muted">Analyse ${esc(ago(risk.timestamp))}</div>
+      <div class="parts">
+        ${components.map(([k, label]) => {
           const v = risk.components?.[k] ?? 0;
-          return `<div>${label} (${w}) <b style="float:right">${Math.round(v)}</b></div>
-                  <div class="bar"><div style="width:${Math.min(100, v)}%;background:${barColor(v)}"></div></div>`;
+          return `<div class="part"><span>${label}</span><span class="track"><b style="width:${Math.min(100, v)}%;background:${barColor(v)}"></b></span><span class="num">${Math.round(v)}</span></div>`;
         }).join('')}
       </div>
-      <div class="card">
-        <h2>Alertes (${risk.alerts?.length ?? 0})</h2>
-        ${risk.alerts?.length ? risk.alerts.map(a => `<div class="alert-item">• ${esc(a)}</div>`).join('') : '<div style="color:#27ae60">Aucune alerte</div>'}
+      <div class="facts">
+        <div><span>Décharge batterie</span><span class="num">${n(risk.predictions?.battery_drain_per_hour, 1, ' %/h')}</span></div>
+        <div><span>Autonomie estimée</span><span class="num">${n(risk.predictions?.battery_hours_left, 1, ' h')}</span></div>
+        <div><span>Signal prévu dans 30 min</span><span class="num" ${risk.predictions?.signal_loss_risk ? 'style="color:var(--threat)"' : ''}>${n(risk.predictions?.signal_dbm_30min, 0, ' dBm')}</span></div>
       </div>
+    </div>`;
+}
+
+function riskDetailsHtml(risk) {
+  if (!risk) return '';
+  return `
+    <div class="card">
+      <h2>Alertes (${risk.alerts?.length ?? 0})</h2>
+      ${risk.alerts?.length ? risk.alerts.map(a => `<div class="alert-item">${esc(a)}</div>`).join('') : '<div style="color:var(--ok)">Aucune alerte</div>'}
     </div>
-    <div class="grid-2">
-      <div class="card">
-        <h2>Domaines suspects</h2>
-        ${risk.suspicious_domains?.length
-          ? `<table><tr><th>Domaine</th><th>Classe</th><th>Score</th></tr>${risk.suspicious_domains.map(d => `<tr><td>${esc(d.domain)}</td><td>${esc(d.class)}</td><td>${esc(d.score)}</td></tr>`).join('')}</table>`
-          : '<div class="muted">Aucun</div>'}
-      </div>
-      <div class="card">
-        <h2>Prédictions et modèles</h2>
-        <div>Décharge batterie : ${n(risk.predictions?.battery_drain_per_hour, 1, ' %/h')} · Autonomie : ${n(risk.predictions?.battery_hours_left, 1, ' h')}</div>
-        <div>Signal mobile dans 30 min : ${n(risk.predictions?.signal_dbm_30min, 0, ' dBm')}${risk.predictions?.signal_loss_risk ? ' (risque de perte)' : ''}</div>
-        <div class="muted" style="margin-top:8px">
-          Isolation Forest / One-Class SVM : ${risk.ml?.score !== undefined ? `actifs (${esc(risk.ml.training_windows)} min d'historique)` : esc(risk.ml?.status)}<br>
-          Référence adaptative : ${risk.baseline?.score !== undefined ? 'active' : esc(risk.baseline?.status)}<br>
-          Classifieur de domaines : ${esc(risk.domain_model)}
-        </div>
+    <div class="card">
+      <h2>Domaines suspects</h2>
+      ${risk.suspicious_domains?.length
+        ? `<table><tr><th>Domaine</th><th>Classe</th><th>Score</th></tr>${risk.suspicious_domains.map(d => `<tr><td>${esc(d.domain)}</td><td>${esc(d.class)}</td><td class="num">${esc(d.score)}</td></tr>`).join('')}</table>`
+        : '<div class="muted">Aucun</div>'}
+      <div class="muted" style="margin-top:12px">
+        Isolation Forest et One-Class SVM : ${risk.ml?.score !== undefined ? `actifs (${esc(risk.ml.training_windows)} min d'historique)` : esc(risk.ml?.status)}<br>
+        Référence adaptative : ${risk.baseline?.score !== undefined ? 'active' : esc(risk.baseline?.status)}<br>
+        Classifieur de domaines : ${esc(risk.domain_model)}
       </div>
     </div>`;
 }
@@ -357,7 +510,7 @@ async function renderDevice(id) {
         <h1 id="device-title">${esc(id)}</h1>
         <div class="muted" id="device-sub"></div>
       </div>
-      <div class="no-print" style="display:flex;gap:8px;flex-wrap:wrap">
+      <div class="no-print actions">
         <select id="export-collection">
           <option value="system_metrics">Métriques système</option>
           <option value="network_metrics">Métriques réseau et tests</option>
@@ -371,15 +524,19 @@ async function renderDevice(id) {
           <option value="86400000">24 heures</option>
           <option value="604800000">7 jours</option>
         </select>
-        <button class="secondary" id="export-csv">Export CSV</button>
+        <button class="secondary" id="export-csv">Exporter en CSV</button>
         <button class="primary" id="export-pdf">Rapport PDF</button>
       </div>
     </div>
     <div id="error" class="error"></div>
 
-    <div class="section" id="risk"></div>
-
-    <div class="section kpis" id="kpis"></div>
+    <div class="risk-layout">
+      <div id="risk"></div>
+      <div>
+        <div class="kpis" id="kpis"></div>
+        <div class="grid-2" id="risk-details" style="margin:18px 0 0"></div>
+      </div>
+    </div>
 
     <div class="grid-2">
       <div class="card"><h2>CPU et RAM (%) – 1 h</h2><div class="chart-box"><canvas id="chart-cpu"></canvas></div></div>
@@ -394,8 +551,8 @@ async function renderDevice(id) {
         <div class="map-head">
           <h2>Carte</h2>
           <div class="no-print map-controls">
-            <select id="map-metric">${Object.entries(NetMap.METRICS).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('')}</select>
-            <select id="map-period">
+            <select id="map-metric" class="small">${Object.entries(NetMap.METRICS).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('')}</select>
+            <select id="map-period" class="small">
               <option value="3600000">Dernière heure</option>
               <option value="86400000">24 heures</option>
               <option value="604800000">7 jours</option>
@@ -452,10 +609,11 @@ async function renderDevice(id) {
       const device = devices.find(d => d._id === id);
       if (device) {
         $('#device-title').textContent = device.name || id;
-        $('#device-sub').textContent = `${device.info?.manufacturer ?? ''} ${device.info?.model ?? ''} · Android ${device.info?.android_version ?? '?'} · dernière synchronisation : ${dateTime(device.last_sync)}`;
+        $('#device-sub').textContent = `${device.info?.manufacturer ?? ''} ${device.info?.model ?? ''}, Android ${device.info?.android_version ?? '?'}, synchronisé ${ago(device.last_sync)}`;
       }
 
       $('#risk').innerHTML = riskHtml(risk);
+      $('#risk-details').innerHTML = riskDetailsHtml(risk);
       renderKpis(sys[0], net[0]);
       renderCharts(sys.slice().reverse(), net.slice().reverse(), history.slice().reverse());
       renderMap(gps.slice().reverse(), mapEvents.slice().reverse());
@@ -484,7 +642,7 @@ async function renderDevice(id) {
 }
 
 function renderKpis(s, net) {
-  const kpi = (label, value) => `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+  const kpi = (label, value) => `<div class="kpi"><div class="label">${label}</div><div class="value">${String(value).replace(/ (%|°C|dBm)/, ' <small>$1</small>')}</div></div>`;
   if (!s) {
     $('#kpis').innerHTML = '<div class="card">Aucune mesure sur la dernière heure.</div>';
     return;
@@ -506,23 +664,25 @@ function renderKpis(s, net) {
 
 function renderCharts(sys, net, history) {
   const sysLabels = sys.map(d => time(d.timestamp));
+  const [cyan, violet, ok, threat, danger] = ['--cyan', '--violet', '--ok', '--threat', '--danger'].map(cssVar);
+  const area = color => ({ borderColor: color, backgroundColor: alpha(color, 0.12), fill: 'origin' });
   lineChart('chart-cpu', sysLabels, [
-    { label: 'CPU', data: sys.map(d => Math.max(0, d.cpu_usage ?? 0)), borderColor: '#dc3c3c' },
-    { label: 'RAM', data: sys.map(d => d.ram_usage), borderColor: '#1e5aa0' },
+    { label: 'CPU', data: sys.map(d => Math.max(0, d.cpu_usage ?? 0)), ...area(cyan) },
+    { label: 'RAM', data: sys.map(d => d.ram_usage), borderColor: violet },
   ], { min: 0, max: 100 });
   lineChart('chart-temp', sysLabels, [
-    { label: 'CPU', data: sys.map(d => d.cpu_temperature), borderColor: '#e67e22' },
-    { label: 'Batterie', data: sys.map(d => d.battery_temperature), borderColor: '#8e44ad' },
+    { label: 'CPU', data: sys.map(d => d.cpu_temperature), borderColor: threat },
+    { label: 'Batterie', data: sys.map(d => d.battery_temperature), borderColor: violet },
   ]);
   lineChart('chart-battery', sysLabels, [
-    { label: 'Niveau', data: sys.map(d => d.battery_level), borderColor: '#27ae60' },
+    { label: 'Niveau', data: sys.map(d => d.battery_level), ...area(ok) },
   ], { min: 0, max: 100 });
   lineChart('chart-net', net.map(d => time(d.timestamp)), [
-    { label: 'Reçu', data: net.map(d => (d.rx_bytes_per_second ?? 0) / 1024), borderColor: '#1e5aa0' },
-    { label: 'Envoyé', data: net.map(d => (d.tx_bytes_per_second ?? 0) / 1024), borderColor: '#16a085' },
+    { label: 'Reçu', data: net.map(d => (d.rx_bytes_per_second ?? 0) / 1024), ...area(cyan) },
+    { label: 'Envoyé', data: net.map(d => (d.tx_bytes_per_second ?? 0) / 1024), borderColor: violet },
   ], { min: 0 });
   lineChart('chart-risk', history.map(d => time(d.timestamp)), [
-    { label: 'Score de risque', data: history.map(d => d.risk_score), borderColor: '#c0392b', stepped: true, tension: 0 },
+    { label: 'Score de risque', data: history.map(d => d.risk_score), ...area(danger), stepped: true, tension: 0 },
   ], { min: 0, max: 100 });
 }
 
@@ -550,7 +710,7 @@ async function renderFleetMap() {
         <div class="muted">Trajet et dernière position de chaque téléphone (une couleur par téléphone)</div>
       </div>
       <div class="no-print">
-        <select id="fleet-period">
+        <select id="fleet-period" class="small">
           <option value="3600000">Dernière heure</option>
           <option value="86400000">24 heures</option>
           <option value="604800000">7 jours</option>
@@ -563,8 +723,10 @@ async function renderFleetMap() {
       <div id="map" class="map-large"></div>
     </div>`);
 
+  const dark = document.documentElement.dataset.theme !== 'light';
+  NetMap.prepare($('#map'), dark);
   map = L.map('map', { preferCanvas: true }).setView([46.6, 2.4], 5);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
+  NetMap.tiles(dark).addTo(map);
   mapLayer = L.layerGroup().addTo(map);
 
   let devices = [];
@@ -591,7 +753,7 @@ async function renderFleetMap() {
       const coords = pts.map(p => [p.latitude, p.longitude]);
       all.push(...coords);
       L.polyline(coords, { color: colorOf(i), weight: 3, opacity: 0.8 }).addTo(mapLayer);
-      L.circleMarker(coords[coords.length - 1], { radius: 9, weight: 2, color: '#fff', fillColor: colorOf(i), fillOpacity: 1 })
+      L.circleMarker(coords[coords.length - 1], { radius: 9, weight: 2, color: cssVar('--surface'), fillColor: colorOf(i), fillOpacity: 1 })
         .bindTooltip(esc(d.name || d._id))
         .bindPopup(popup(d, pts[pts.length - 1]))
         .addTo(mapLayer);
@@ -704,7 +866,7 @@ async function renderInstall() {
       <div class="card">
         <h2>1. Installer</h2>
         <p>Scanne ce QR code avec l'appareil photo du téléphone :</p>
-        <div id="qrcode" style="margin:12px 0"></div>
+        <div id="qrcode" class="qr"></div>
         <div class="muted">ou ouvre <b>${esc(installUrl)}</b></div>
         <div id="release-info" style="margin-top:12px">Chargement...</div>
       </div>
@@ -783,11 +945,11 @@ async function renderAlerts() {
             <tr>
               <td>${dateTime(p.timestamp)}</td>
               <td><a href="#/device/${encodeURIComponent(p.device_id)}">${esc(names[p.device_id] ?? p.device_id)}</a></td>
-              <td>${Math.round(p.risk_score)}</td>
-              <td><span class="badge" style="background:${classColor(p.risk_class)}">${esc(p.risk_class)}</span></td>
+              <td class="num">${Math.round(p.risk_score)}</td>
+              <td><span class="badge" style="color:${classColor(p.risk_class)}">${esc(p.risk_class)}</span></td>
               <td>${(p.alerts ?? []).map(esc).join('<br>')}</td>
             </tr>`).join('')}</table>`
-        : '<div style="color:#27ae60">Aucune alerte sur les dernières 24 h</div>';
+        : '<div style="color:var(--ok)">Aucune alerte sur les dernières 24 h</div>';
       $('#error').textContent = '';
     } catch (err) {
       $('#error').textContent = err.message;

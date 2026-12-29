@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ScrollView, View, Text, StyleSheet, PermissionsAndroid, TouchableOpacity } from 'react-native';
+import { ScrollView, View, StyleSheet, PermissionsAndroid, TouchableOpacity } from 'react-native';
+import { Text, Theme, useThemedStyles } from '../ui/theme';
 import NetworkMetrics, { ConnectionInfo, WifiInfo, MobileInfo } from '../native/NetworkMetrics';
 import NetworkTests, { DnsResult, TcpResult, HttpResult, ThroughputResult } from '../native/NetworkTests';
 import { insert, getRecent } from '../database/db';
@@ -91,6 +92,7 @@ const cellMeasures = (c: RadioCell) =>
     : `Signal ${val(c.dbm, ' dBm')}`;
 
 export default function NetworkScreen() {
+  const styles = useThemedStyles(makeStyles);
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
   const [wifi, setWifi] = useState<WifiInfo | null>(null);
   const [mobile, setMobile] = useState<MobileInfo | null>(null);
@@ -241,7 +243,7 @@ export default function NetworkScreen() {
       ))}
 
       <View style={styles.card}>
-        <Text style={styles.title}>Connexion active</Text>
+        <Text display style={styles.title}>Connexion active</Text>
         {connection ? (
           <>
             <Text>Type : {connection.transport}</Text>
@@ -255,7 +257,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Wi-Fi</Text>
+        <Text display style={styles.title}>Wi-Fi</Text>
         {wifi ? (
           <>
             <Text>SSID : {wifi.ssid}</Text>
@@ -268,7 +270,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Réseau mobile</Text>
+        <Text display style={styles.title}>Réseau mobile</Text>
         {mobile ? (
           <>
             <Text>Opérateur : {mobile.operator || 'N/A'}</Text>
@@ -283,7 +285,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Cellule servante (mesures radio)</Text>
+        <Text display style={styles.title}>Cellule servante (mesures radio)</Text>
         <Text style={styles.small}>Signalisation via API Android (sans root)</Text>
         {radio && radio.serving.length > 0 ? (
           radio.serving.map(c => (
@@ -308,7 +310,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Enregistrement réseau</Text>
+        <Text display style={styles.title}>Enregistrement réseau</Text>
         {radio?.registration ? (
           <>
             <Text>Opérateur : {radio.registration.operator ?? 'N/A'}</Text>
@@ -335,7 +337,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Cellules voisines ({radio?.neighbors.length ?? 0})</Text>
+        <Text display style={styles.title}>Cellules voisines ({radio?.neighbors.length ?? 0})</Text>
         {radio && radio.neighbors.length > 0 ? (
           radio.neighbors.map((c, i) => (
             <Text key={`${i}-${c.tech}-${c.pci}-${c.arfcn}`}>
@@ -348,7 +350,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Signalisation (temps réel)</Text>
+        <Text display style={styles.title}>Signalisation (temps réel)</Text>
         {signaling.length === 0 ? (
           <Text>Aucun événement pour l'instant (changement de cellule ou de technologie)</Text>
         ) : (
@@ -362,7 +364,7 @@ export default function NetworkScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Tests réseau actifs</Text>
+        <Text display style={styles.title}>Tests réseau actifs</Text>
         <TouchableOpacity
           style={[styles.button, testing && styles.buttonDisabled]}
           disabled={testing}
@@ -420,17 +422,17 @@ export default function NetworkScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  container: { padding: 16 },
-  card: { backgroundColor: '#fff', borderRadius: 8, padding: 16, marginBottom: 12, elevation: 2 },
-  title: { fontSize: 18, fontWeight: 'bold', marginBottom: 8 },
-  subtitle: { fontSize: 16, fontWeight: 'bold', marginTop: 12, marginBottom: 4 },
-  error: { color: 'red', marginBottom: 4 },
-  small: { fontSize: 12, color: '#666', marginTop: 6 },
+const makeStyles = (t: Theme) => StyleSheet.create({
+  container: { padding: 16, backgroundColor: t.bg },
+  card: { backgroundColor: t.surface, borderRadius: 12, padding: 16, marginBottom: 12, borderWidth: 1, borderColor: t.line },
+  title: { fontSize: 17, marginBottom: 8 },
+  subtitle: { fontSize: 15, fontWeight: 'bold', marginTop: 12, marginBottom: 4, color: t.cyan },
+  error: { color: t.danger, marginBottom: 4 },
+  small: { fontSize: 12, color: t.muted, marginTop: 6 },
   bold: { fontWeight: 'bold' },
-  warning: { color: '#c0392b', fontWeight: 'bold' },
-  block: { marginBottom: 6 },
-  button: { backgroundColor: '#1e5aa0', padding: 10, borderRadius: 6, alignItems: 'center' },
-  buttonDisabled: { backgroundColor: '#8aa8c8' },
-  buttonText: { color: '#fff', fontWeight: 'bold' },
+  warning: { color: t.danger, fontWeight: 'bold' },
+  block: { marginBottom: 6, paddingLeft: 10, borderLeftWidth: 2, borderLeftColor: t.line },
+  button: { backgroundColor: t.cyan, padding: 12, borderRadius: 10, alignItems: 'center' },
+  buttonDisabled: { opacity: 0.5 },
+  buttonText: { color: t.onAccent, fontWeight: 'bold' },
 });

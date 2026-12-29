@@ -3,7 +3,10 @@
 	tls {
 		protocols tls1.3
 	}
-	encode gzip
+	# Pas de compression pour l'APK : il est déjà compressé, et la compression à la volée ralentit
+	# le téléchargement et masque sa taille (le téléphone ne voit pas la progression)
+	@compressible not path /install/*
+	encode @compressible gzip
 	reverse_proxy backend:5000
 }
 

@@ -404,6 +404,9 @@ def data(collection):
     if collection not in SYNC_COLLECTIONS:
         return {"error": "Collection inconnue"}, 404
     limit = min(request.args.get("limit", 100, type=int), 2000)
+    # fields : champs à renvoyer (ex. timestamp,risk_class), pour alléger les réponses
+    fields = [f for f in request.args.get("fields", "").split(",") if f]
+    projection = {"_id": 0, **{f: 1 for f in fields}}
     max_points = request.args.get("max_points", type=int)
     since = request.args.get("since", type=int)
     if max_points and since:
@@ -415,12 +418,12 @@ def data(collection):
             {"$sort": {"timestamp": 1}},
             {"$group": {"_id": {"$floor": {"$divide": ["$timestamp", bucket]}}, "doc": {"$first": "$$ROOT"}}},
             {"$replaceRoot": {"newRoot": "$doc"}},
-            {"$project": {"_id": 0}},
+            {"$project": projection},
             {"$sort": {"timestamp": -1}},
             {"$limit": min(max_points, limit)},
         ]
         return jsonify(list(get_db()[collection].aggregate(pipeline, allowDiskUse=True)))
-    docs = get_db()[collection].find(data_query(), {"_id": 0}).sort("timestamp", -1).limit(limit)
+    docs = get_db()[collection].find(data_query(), projection).sort("timestamp", -1).limit(limit)
     return jsonify(list(docs))
 
 

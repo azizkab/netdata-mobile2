@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ScrollView, View, Text, StyleSheet, TouchableOpacity, Alert, Switch, TextInput } from 'react-native';
+import { ScrollView, View, StyleSheet, TouchableOpacity, Alert, Switch } from 'react-native';
+import { Text, TextInput, Theme, useTheme, useThemedStyles } from '../ui/theme';
 import { TABLES, TableName, countRows, clearAll, countUnsynced, getSetting } from '../database/db';
 import { COLLECT_INTERVAL_MS, startBackground, stopBackground, isBackgroundRunning } from '../services/collector';
 import { login, logout, isLoggedIn, pairDevice } from '../services/api';
@@ -9,6 +10,8 @@ import FlowMonitor from '../native/FlowMonitor';
 const errorText = (e: any) => e?.message ?? String(e);
 
 export default function SettingsScreen() {
+  const styles = useThemedStyles(makeStyles);
+  const { theme, setThemeName } = useTheme();
   const [counts, setCounts] = useState<Record<TableName, number> | null>(null);
   const [background, setBackground] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -161,7 +164,7 @@ export default function SettingsScreen() {
       {info && <Text style={styles.info}>{info}</Text>}
 
       <View style={styles.card}>
-        <Text style={styles.title}>Serveur</Text>
+        <Text display style={styles.title}>Serveur</Text>
         {loggedIn ? (
           <>
             <Text>Connecté à {serverUrl} ({username})</Text>
@@ -174,7 +177,7 @@ export default function SettingsScreen() {
               <Text style={styles.buttonText}>{busy ? 'Envoi...' : 'Synchroniser maintenant'}</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[styles.button, styles.secondary]} onPress={handleLogout}>
-              <Text style={styles.buttonText}>Se déconnecter</Text>
+              <Text style={styles.buttonTextSecondary}>Se déconnecter</Text>
             </TouchableOpacity>
           </>
         ) : (
@@ -238,10 +241,26 @@ export default function SettingsScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Collecte en arrière-plan</Text>
+        <Text display style={styles.title}>Apparence</Text>
+        <View style={styles.themeSwitch}>
+          {(['dark', 'light'] as const).map(name => (
+            <TouchableOpacity
+              key={name}
+              style={[styles.themeOption, theme.name === name && styles.themeOptionOn]}
+              onPress={() => setThemeName(name)}>
+              <Text style={{ color: theme.name === name ? theme.text : theme.muted, fontWeight: '500' }}>
+                {name === 'dark' ? 'Sombre' : 'Clair'}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </View>
+
+      <View style={styles.card}>
+        <Text display style={styles.title}>Collecte en arrière-plan</Text>
         <View style={styles.row}>
           <Text>Service actif (notification permanente)</Text>
-          <Switch value={background} onValueChange={toggleBackground} />
+          <Switch value={background} onValueChange={toggleBackground} trackColor={{ false: theme.line, true: theme.cyan }} thumbColor={background ? theme.text : theme.muted} />
         </View>
         <Text style={styles.small}>
           Quand il est activé, la collecte continue même si l'app est fermée ou l'écran éteint.
@@ -249,10 +268,10 @@ export default function SettingsScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Flux réseau (VPN local)</Text>
+        <Text display style={styles.title}>Flux réseau (VPN local)</Text>
         <View style={styles.row}>
           <Text>Capture des requêtes DNS</Text>
-          <Switch value={vpn} onValueChange={toggleVpn} />
+          <Switch value={vpn} onValueChange={toggleVpn} trackColor={{ false: theme.line, true: theme.cyan }} thumbColor={vpn ? theme.text : theme.muted} />
         </View>
         <Text style={styles.small}>
           Seul le DNS passe par le VPN : domaines contactés, temps de réponse et application à l'origine.
@@ -268,7 +287,7 @@ export default function SettingsScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>Base de données locale</Text>
+        <Text display style={styles.title}>Base de données locale</Text>
         <Text style={styles.small}>SQLite chiffrée (SQLCipher AES-256)</Text>
         <Text style={styles.small}>Collecte automatique toutes les {COLLECT_INTERVAL_MS / 1000} s</Text>
         {counts ? (
@@ -286,32 +305,34 @@ export default function SettingsScreen() {
           <Text style={styles.buttonText}>Actualiser</Text>
         </TouchableOpacity>
         <TouchableOpacity style={[styles.button, styles.danger]} onPress={confirmClear}>
-          <Text style={styles.buttonText}>Vider la base</Text>
+          <Text style={styles.buttonTextDanger}>Vider la base</Text>
         </TouchableOpacity>
       </View>
     </ScrollView>
   );
 }
 
-const styles = StyleSheet.create({
-  container: { padding: 16 },
-  card: { backgroundColor: '#fff', borderRadius: 8, padding: 16, marginBottom: 12, elevation: 2 },
-  title: { fontSize: 18, fontWeight: 'bold', marginBottom: 4 },
-  small: { fontSize: 12, color: '#666', marginBottom: 4 },
-  label: { marginTop: 8, marginBottom: 4, fontWeight: 'bold' },
-  input: { borderWidth: 1, borderColor: '#ccc', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8 },
-  code: { fontSize: 24, letterSpacing: 8, textAlign: 'center' },
-  link: { color: '#1e5aa0', textAlign: 'center', marginTop: 12 },
-  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 4 },
+const makeStyles = (t: Theme) => StyleSheet.create({
+  container: { padding: 16, backgroundColor: t.bg },
+  card: { backgroundColor: t.surface, borderRadius: 12, padding: 16, marginBottom: 12, borderWidth: 1, borderColor: t.line },
+  title: { fontSize: 17, marginBottom: 6 },
+  small: { fontSize: 12, color: t.muted, marginBottom: 4 },
+  label: { marginTop: 10, marginBottom: 4, fontWeight: 'bold', color: t.muted },
+  input: { borderWidth: 1, borderColor: t.line, backgroundColor: t.raised, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 9 },
+  code: { fontSize: 28, letterSpacing: 10, textAlign: 'center', color: t.cyan },
+  link: { color: t.cyan, textAlign: 'center', marginTop: 14 },
+  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 5 },
   bold: { fontWeight: 'bold' },
-  error: { color: 'red', marginBottom: 8 },
-  info: { color: 'green', marginBottom: 8 },
-  button: { backgroundColor: '#1e5aa0', padding: 10, borderRadius: 6, alignItems: 'center', marginTop: 12 },
-  secondary: { backgroundColor: '#6c7a89' },
-  danger: { backgroundColor: '#c0392b' },
-  disabled: { backgroundColor: '#8aa8c8' },
-  buttonText: { color: '#fff', fontWeight: 'bold' },
+  error: { color: t.danger, marginBottom: 8 },
+  info: { color: t.ok, marginBottom: 8 },
+  button: { backgroundColor: t.cyan, padding: 12, borderRadius: 10, alignItems: 'center', marginTop: 12 },
+  secondary: { backgroundColor: t.raised, borderWidth: 1, borderColor: t.line },
+  danger: { backgroundColor: 'transparent', borderWidth: 1, borderColor: t.danger },
+  disabled: { opacity: 0.5 },
+  buttonText: { color: t.onAccent, fontWeight: 'bold' },
+  buttonTextSecondary: { color: t.text, fontWeight: 'bold' },
+  buttonTextDanger: { color: t.danger, fontWeight: 'bold' },
+  themeSwitch: { flexDirection: 'row', backgroundColor: t.raised, borderRadius: 10, padding: 3, borderWidth: 1, borderColor: t.line, marginTop: 6 },
+  themeOption: { flex: 1, paddingVertical: 8, borderRadius: 8, alignItems: 'center' },
+  themeOptionOn: { backgroundColor: t.surface },
 });
-
-
-
