@@ -6,6 +6,8 @@ import { COLLECT_INTERVAL_MS, startBackground, stopBackground, isBackgroundRunni
 import { login, logout, isLoggedIn, pairDevice } from '../services/api';
 import { syncOnce, SYNC_INTERVAL_MS } from '../services/sync';
 import FlowMonitor from '../native/FlowMonitor';
+import SystemMetrics from '../native/SystemMetrics';
+import { UpdateInfo, checkForUpdate, installUpdate } from '../services/update';
 
 const errorText = (e: any) => e?.message ?? String(e);
 
@@ -29,6 +31,9 @@ export default function SettingsScreen() {
   const [busy, setBusy] = useState(false);
   const [vpn, setVpn] = useState(false);
   const [usageAccess, setUsageAccess] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -59,6 +64,7 @@ export default function SettingsScreen() {
     };
     loadServer();
     refresh();
+    SystemMetrics.getAppVersion().then(v => setAppVersion(v.versionName)).catch(() => {});
   }, [refresh]);
 
   const handleLogin = async () => {
@@ -137,6 +143,18 @@ export default function SettingsScreen() {
       }
     } catch (e: any) {
       setError(errorText(e));
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setUpdateMessage('Recherche...');
+    try {
+      const u = await checkForUpdate();
+      setUpdate(u);
+      setUpdateMessage(!u ? 'Associe d\'abord le téléphone à un serveur, ou aucune version n\'est publiée.'
+        : u.available ? null : 'L\'application est à jour.');
+    } catch (e: any) {
+      setUpdateMessage('Vérification impossible : ' + errorText(e));
     }
   };
 
@@ -238,6 +256,33 @@ export default function SettingsScreen() {
             </TouchableOpacity>
           </>
         )}
+      </View>
+
+      <View style={styles.card}>
+        <Text display style={styles.title}>Application</Text>
+        <View style={styles.row}>
+          <Text>Version installée</Text>
+          <Text style={styles.bold}>{appVersion ?? '...'}</Text>
+        </View>
+        {update && (
+          <View style={styles.row}>
+            <Text>Dernière version publiée</Text>
+            <Text style={styles.bold}>{update.latest}</Text>
+          </View>
+        )}
+        {updateMessage && <Text style={styles.small}>{updateMessage}</Text>}
+        {update?.available ? (
+          <TouchableOpacity style={styles.button} onPress={() => installUpdate(update)}>
+            <Text style={styles.buttonText}>Installer la version {update.latest} ({update.sizeMb} Mo)</Text>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity style={[styles.button, styles.secondary]} onPress={handleCheckUpdate}>
+            <Text style={styles.buttonTextSecondary}>Rechercher une mise à jour</Text>
+          </TouchableOpacity>
+        )}
+        <Text style={styles.small}>
+          La recherche est aussi faite au lancement de l'app, et toutes les 6 h en arrière-plan (notification).
+        </Text>
       </View>
 
       <View style={styles.card}>

@@ -381,6 +381,18 @@ def revoke_device(device_id):
     return {"device_id": device_id, "revoked": True}
 
 
+@app.delete("/api/devices/<device_id>")
+@admin_required
+def delete_device(device_id):
+    """Supprime un téléphone et toutes ses données. Le téléphone ne peut plus synchroniser (nouvelle association nécessaire)."""
+    db = get_db()
+    if db.devices.delete_one({"_id": device_id}).deleted_count == 0:
+        return {"error": "Téléphone inconnu"}, 404
+    deleted = {name: db[name].delete_many({"device_id": device_id}).deleted_count for name in SYNC_COLLECTIONS}
+    db.risk_live.delete_one({"_id": device_id})
+    return {"device_id": device_id, "deleted": deleted}
+
+
 def data_query():
     """Filtres communs : device_id, kind (une ou plusieurs valeurs séparées par des virgules), since / until (ms)."""
     query = {}

@@ -228,6 +228,7 @@ function laneRow(d, predictions) {
       <div class="lane-actions no-print">
         <button class="secondary small" data-action="rename">Renommer</button>
         ${d.revoked ? '' : '<button class="danger small" data-action="revoke">Révoquer</button>'}
+        <button class="danger small" data-action="delete">Supprimer</button>
       </div>
     </div>`;
 }
@@ -299,6 +300,15 @@ async function renderDevices() {
       if (action === 'revoke') {
         if (confirm('Révoquer ce téléphone ? Il ne pourra plus envoyer de données (un nouveau code sera nécessaire).')) {
           await api(`/api/devices/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
+        }
+        return load();
+      }
+      if (action === 'delete') {
+        const name = row.querySelector('.who b')?.textContent ?? id;
+        if (confirm(`Supprimer définitivement « ${name} » ?\n\nToutes ses données (mesures, positions, analyses) seront effacées du serveur. `
+          + 'Le téléphone ne pourra plus envoyer de données sans nouvelle association. Cette action est irréversible.')) {
+          await api(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          historyAt = 0;
         }
         return load();
       }

@@ -43,7 +43,13 @@ export interface ThermalZone {
   temp: number;
 }
 
+export interface AppVersion {
+  versionName: string;
+  versionCode: number;
+}
+
 interface SystemMetricsInterface {
+  getAppVersion(): Promise<AppVersion>;
   getMemoryInfo(): Promise<MemoryInfo>;
   getStorageInfo(): Promise<StorageInfo>;
   getBatteryInfo(): Promise<BatteryInfo>;

@@ -1,11 +1,12 @@
 import React, { useEffect } from 'react';
-import { PermissionsAndroid, Permission, Platform, StatusBar } from 'react-native';
+import { PermissionsAndroid, Permission, Platform, StatusBar, Alert } from 'react-native';
 import { NavigationContainer, DarkTheme, DefaultTheme } from '@react-navigation/native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import AppNavigator from './src/navigation/AppNavigator';
 import { saveDeviceInfo } from './src/database/db';
 import { startCollector } from './src/services/collector';
 import { ThemeProvider, useTheme, FONTS } from './src/ui/theme';
+import { checkForUpdate, installUpdate } from './src/services/update';
 
 const requestPermissions = async () => {
   const permissions: Permission[] = [
@@ -28,6 +29,20 @@ export default function App() {
         console.warn('Initialisation :', e);
       }
       startCollector();
+
+      // Nouvelle version publiée sur le serveur : proposition d'installation au lancement
+      try {
+        const update = await checkForUpdate();
+        if (update?.available) {
+          Alert.alert(
+            'Mise à jour disponible',
+            `La version ${update.latest} (${update.sizeMb} Mo) est disponible. Version installée : ${update.current}.`,
+            [{ text: 'Plus tard', style: 'cancel' }, { text: 'Installer', onPress: () => installUpdate(update) }],
+          );
+        }
+      } catch (e) {
+        console.warn('Mise à jour :', e);
+      }
     };
     init();
   }, []);

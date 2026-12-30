@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import com.facebook.react.bridge.Arguments
@@ -19,6 +20,23 @@ class SystemMetricsModule(private val reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
   override fun getName() = "SystemMetrics"
+
+  // Version installée de l'application (pour la mise à jour automatique)
+  @Suppress("DEPRECATION")
+  @ReactMethod
+  fun getAppVersion(promise: Promise) {
+    try {
+      val info = reactContext.packageManager.getPackageInfo(reactContext.packageName, 0)
+      val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else info.versionCode.toLong()
+      val map = Arguments.createMap()
+      map.putString("versionName", info.versionName ?: "")
+      map.putDouble("versionCode", code.toDouble())
+      promise.resolve(map)
+    } catch (e: Exception) {
+      promise.reject("VERSION_ERROR", e)
+    }
+  }
 
   @ReactMethod
   fun getMemoryInfo(promise: Promise) {

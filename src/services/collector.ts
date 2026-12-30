@@ -7,6 +7,7 @@ import { autoSync, SYNC_INTERVAL_MS, getLastRisk, RiskReport } from './sync';
 import FlowMonitor from '../native/FlowMonitor';
 import SignalingMonitor from '../native/SignalingMonitor';
 import { runAutoSiteTests } from './siteTests';
+import { notifyUpdateIfNeeded } from './update';
 
 export const COLLECT_INTERVAL_MS = 10000;
 const GPS_INTERVAL_MS = 5000;
@@ -271,6 +272,8 @@ export const collectOnce = async () => {
 
   // Tests automatiques des sites favoris (toutes les 15 min si activés), sans bloquer la collecte
   runAutoSiteTests().catch(e => console.warn('Tests de sites :', e));
+  // Nouvelle version de l'app publiée sur le serveur : notification (vérifié toutes les 6 h)
+  notifyUpdateIfNeeded().catch(e => console.warn('Mise à jour :', e));
 };
 
 export const startCollector = () => {
