@@ -129,6 +129,9 @@ function route() {
   if (hash === '#/alerts') return renderAlerts();
   if (hash === '#/map') return renderFleetMap();
   if (hash === '#/install') return renderInstall();
+  if (hash === '#/security') return renderSecurity();
+  if (hash === '#/cells') return renderCells();
+  if (hash === '#/ml') return renderQuality();
   return renderDevices();
 }
 
@@ -163,6 +166,7 @@ function renderLogin() {
       <form id="login-form">
         <input name="username" placeholder="Utilisateur" value="admin" autocomplete="username" required>
         <input name="password" type="password" placeholder="Mot de passe" autocomplete="current-password" required>
+        <input name="code" class="hidden" placeholder="Code de vérification (6 chiffres)" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
         <button class="primary" type="submit">Se connecter</button>
         <div id="login-error" class="error"></div>
       </form>
@@ -174,10 +178,17 @@ function renderLogin() {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: form.get('username'), password: form.get('password') }),
+      body: JSON.stringify({ username: form.get('username'), password: form.get('password'), code: form.get('code') || undefined }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
+      // Double authentification activée : on demande le code de l'application d'authentification
+      if (body.totp_required) {
+        const code = e.target.querySelector('[name="code"]');
+        code.classList.remove('hidden');
+        code.required = true;
+        code.focus();
+      }
       $('#login-error').textContent = body.error || 'Connexion impossible';
       return;
     }
@@ -508,6 +519,92 @@ function riskDetailsHtml(risk) {
         Référence adaptative : ${risk.baseline?.score !== undefined ? 'active' : esc(risk.baseline?.status)}<br>
         Classifieur de domaines : ${esc(risk.domain_model)}
       </div>
+    </div>
+    ${explainHtml(risk)}
+    ${threatsHtml(risk.threats)}
+    ${cellHtml(risk.cells)}`;
+}
+
+const COMPONENT_LABELS = { ml: 'Modèle ML', behavioral: 'Comportement', url: 'Domaines', mobile: 'Réseau mobile' };
+const COMPONENT_COLORS = { ml: '--violet', behavioral: '--threat', url: '--warn', mobile: '--cyan' };
+
+function featureValue(f, v) {
+  if (f.feature === 'bytes_per_second') return v >= 1e6 ? n(v / 1e6, 1, ' Mo/s') : n(v / 1e3, 1, ' Ko/s');
+  if (f.unit === '') return f.feature.endsWith('ratio') ? n(v * 100, 0, ' %') : n(v, 2);
+  return n(v, 1, ` ${f.unit}`);
+}
+
+function explainHtml(risk) {
+  const e = risk.explanation;
+  if (!e) return '';
+  const total = Object.values(e.contributions).reduce((a, b) => a + b, 0);
+  return `
+    <div class="card threats">
+      <h2>Pourquoi ce score ? <span class="muted" style="font:500 13px Barlow">IA explicable</span></h2>
+      <h3>Composition du score (${n(total, 0)} points)</h3>
+      <div class="stack-bar">${Object.entries(e.contributions).filter(([, v]) => v > 0).map(([k, v]) =>
+        `<b style="flex:${v};background:var(${COMPONENT_COLORS[k]})" title="${COMPONENT_LABELS[k]} : ${n(v, 1)} pts"></b>`).join('')}</div>
+      <div class="legend-row">${Object.entries(e.contributions).map(([k, v]) =>
+        `<span><i style="background:var(${COMPONENT_COLORS[k]})"></i>${COMPONENT_LABELS[k]}<b class="num">${n(v, 1)}</b></span>`).join('')}</div>
+      <h3 style="margin-top:16px">Ce qui rend la situation inhabituelle pour le modèle ML</h3>
+      ${e.ml_features?.length
+        ? `<div class="parts explain">${e.ml_features.map(f => `
+            <div class="part"><span>${esc(f.label)} <span class="muted">${featureValue(f, f.value)} au lieu de ${featureValue(f, f.usual)}</span></span>
+              <span class="track"><b style="width:${Math.min(100, f.contribution)}%;background:${barColor(f.contribution)}"></b></span>
+              <span class="num">${n(f.contribution, 0)}</span></div>`).join('')}</div>
+          <div class="muted" style="margin-top:8px">Points du score ML expliqués par chaque mesure : Isolation Forest et One-Class SVM sont réévalués en remettant chaque mesure à sa valeur habituelle.</div>`
+        : `<div class="muted">${risk.ml?.score !== undefined ? 'Aucune mesure ne s\'écarte de l\'habitude.' : esc(risk.ml?.status ?? '')}</div>`}
+    </div>`;
+}
+
+function cellIdText(c) {
+  return `${esc(c.tech ?? '?')} ${esc(c.mcc ?? '?')}-${esc(c.mnc ?? '?')} · cellule ${esc(c.cell_id ?? '?')}`;
+}
+
+function cellHtml(c) {
+  if (!c) return '';
+  const s = c.serving;
+  return `
+    <div class="card threats">
+      <h2>Antenne de service <span class="muted" style="font:500 13px Barlow">détection de fausses antennes</span></h2>
+      ${s ? `
+        <div class="facts cell-facts">
+          <div><span>Antenne</span><span>${cellIdText(s)}</span></div>
+          <div><span>TAC · PCI · ARFCN</span><span class="num">${esc(s.tac ?? '–')} · ${esc(s.pci ?? '–')} · ${esc(s.arfcn ?? '–')}</span></div>
+          <div><span>Signal</span><span class="num">${n(s.level, 0, ' dBm')}</span></div>
+          <div><span>Antennes voisines</span><span class="num">${esc(s.neighbors)}</span></div>
+          <div><span>Connue de la flotte</span><span>${s.known
+            ? `oui, ${esc(s.observations)} mesures par ${esc(s.devices)} téléphone(s) depuis ${esc(dateTime(s.first_seen))}`
+            : '<span style="color:var(--warn)">non, vue pour la première fois</span>'}</span></div>
+          <div><span>Antennes connues à moins de 2 km</span><span class="num">${esc(s.known_nearby)}</span></div>
+        </div>` : '<div class="muted">Aucune mesure radio récente.</div>'}
+      <h3 style="margin-top:16px">Indicateurs de fausse antenne (${c.findings.length})</h3>
+      ${c.findings.length
+        ? c.findings.map(f => `<div class="alert-item"><b>${esc(f.type)}</b> : ${esc(f.detail)} <span class="muted">(+${esc(f.score)})</span></div>`).join('')
+        : '<div style="color:var(--ok)">Aucun indicateur : antenne cohérente avec l\'historique de la flotte</div>'}
+    </div>`;
+}
+
+function threatsHtml(t) {
+  if (!t) return '';
+  const app = a => a ? esc(a) : '<span class="muted">inconnue</span>';
+  const table = (title, head, rows) => `
+    <h3>${title} (${rows.length})</h3>
+    ${rows.length ? `<div class="table-scroll"><table><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.join('')}</table></div>` : '<div class="muted">Rien de détecté</div>'}`;
+  const sources = Object.entries(t.intel?.sources ?? {}).map(([name, s]) =>
+    `${esc(name)} : ${s.updated_at ? `${esc(s.count)} domaines, mise à jour ${esc(ago(s.updated_at))}` : 'pas encore téléchargée'}${s.error ? ` <span style="color:var(--threat)">(dernier essai en échec)</span>` : ''}`);
+  return `
+    <div class="card threats">
+      <h2>Menaces réseau avancées</h2>
+      ${table('Domaines présents dans les listes de menaces', ['Domaine', 'Correspondance', 'Liste', 'Application'],
+        (t.intel_hits ?? []).map(h => `<tr><td>${esc(h.domain)}</td><td>${esc(h.matched)}</td><td>${esc(h.sources.join(', '))}</td><td>${app(h.app)}</td></tr>`))}
+      ${table('Communications périodiques (C2 beaconing)', ['Domaine', 'Intervalle', 'Requêtes (1 h)', 'Régularité', 'Application'],
+        (t.beacons ?? []).map(b => `<tr><td>${esc(b.domain)}</td><td class="num">${n(b.interval_s, 0, ' s')}</td><td class="num">${esc(b.queries)}</td><td class="num">${n(b.regularity * 100, 0, ' %')}</td><td>${app(b.app)}</td></tr>`))}
+      ${table('DNS tunneling', ['Domaine', 'Sous-domaines (10 min)', 'Longueur moyenne', 'Entropie', 'Application'],
+        (t.tunnels ?? []).map(x => `<tr><td>${esc(x.domain)}</td><td class="num">${esc(x.subdomains)}</td><td class="num">${n(x.avg_length, 0)}</td><td class="num">${n(x.entropy, 2)}</td><td>${app(x.app)}</td></tr>`))}
+      ${table('Trafic anormal par application', ['Application', 'Anomalie', 'Détail'],
+        (t.apps ?? []).map(a => `<tr><td>${esc(a.app)}</td><td>${esc(a.type)}</td><td>${esc(a.detail)}</td></tr>`))}
+      <div class="muted" style="margin-top:12px">Listes de menaces : ${sources.join(' · ') || 'non chargées'}</div>
     </div>`;
 }
 
@@ -1120,6 +1217,271 @@ async function renderInstall() {
   });
 }
 
+/* ---------- Antennes vues par la flotte (détection de fausses antennes) ---------- */
+
+async function renderCells() {
+  view(`
+    <div class="toolbar"><div><h1>Antennes</h1><div class="muted">Antennes relais vues par la flotte : position moyenne (GPS) et antennes suspectes</div></div>
+      <div class="no-print"><label class="muted"><input type="checkbox" id="cells-suspect"> Seulement les suspectes</label></div></div>
+    <div id="error" class="error"></div>
+    <div class="kpis" id="cells-kpis" style="margin-bottom:18px"></div>
+    <div class="card"><div id="map" class="map-large"></div></div>
+    <div class="card section">
+      <h2>Antennes suspectes</h2>
+      <div class="table-scroll" id="cells-suspects"></div>
+    </div>`);
+
+  const dark = document.documentElement.dataset.theme !== 'light';
+  NetMap.prepare($('#map'), dark);
+  map = L.map('map', { preferCanvas: true }).setView([46.6, 2.4], 5);
+  NetMap.tiles(dark).addTo(map);
+  mapLayer = L.layerGroup().addTo(map);
+  let all = [];
+  let fitted = false;
+
+  const popup = c => `<b>${cellIdText(c)}</b><br>
+    TAC ${esc(c.tacs.join(', ') || '–')} · PCI ${esc(c.pcis.join(', ') || '–')} · ARFCN ${esc(c.arfcns.join(', ') || '–')}<br>
+    ${esc(c.observations)} mesures · ${esc(c.devices)} téléphone(s) · signal moyen ${n(c.level, 0, ' dBm')} · voisines ${n(c.neighbors, 1)}<br>
+    Vue du ${esc(dateTime(c.first_seen))} au ${esc(dateTime(c.last_seen))}
+    ${c.suspect_count ? `<br><b style="color:var(--danger)">Suspecte</b> (${esc(ago(c.suspect_at))}) : ${esc(c.suspect_reasons.join(', '))}` : ''}`;
+
+  const draw = () => {
+    const onlySuspect = $('#cells-suspect').checked;
+    mapLayer.clearLayers();
+    const shown = all.filter(c => c.lat != null && (!onlySuspect || c.suspect_count));
+    shown.sort((a, b) => (a.suspect_count > 0) - (b.suspect_count > 0)).forEach(c => {
+      const color = c.suspect_count ? cssVar('--danger') : cssVar('--ok');
+      L.circleMarker([c.lat, c.lon], { radius: c.suspect_count ? 9 : 6, weight: 2, color: cssVar('--surface'), fillColor: color, fillOpacity: 0.9 })
+        .bindPopup(popup(c)).addTo(mapLayer);
+    });
+    if (!fitted && shown.length) {
+      map.fitBounds(shown.map(c => [c.lat, c.lon]), { maxZoom: 15, padding: [20, 20] });
+      fitted = true;
+    }
+  };
+
+  const load = async () => {
+    try {
+      all = await api('/api/cells');
+    } catch (err) {
+      $('#error').textContent = err.message;
+      return;
+    }
+    const suspects = all.filter(c => c.suspect_count).sort((a, b) => b.suspect_at - a.suspect_at);
+    const kpi = (label, value) => `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+    $('#cells-kpis').innerHTML = [
+      kpi('Antennes connues', all.length),
+      kpi('Localisées', all.filter(c => c.lat != null).length),
+      kpi('Suspectes', `<span style="color:var(${suspects.length ? '--danger' : '--ok'})">${suspects.length}</span>`),
+      kpi('Opérateurs (MCC-MNC)', new Set(all.map(c => `${c.mcc}-${c.mnc}`)).size),
+    ].join('');
+    $('#cells-suspects').innerHTML = suspects.length
+      ? `<table><tr><th>Antenne</th><th>TAC</th><th>PCI</th><th>Dernière alerte</th><th>Indicateurs</th><th>Mesures</th></tr>${suspects.map(c => `
+          <tr><td>${cellIdText(c)}</td><td class="num">${esc(c.tacs.join(', ') || '–')}</td><td class="num">${esc(c.pcis.join(', ') || '–')}</td>
+          <td>${esc(dateTime(c.suspect_at))}</td><td>${esc(c.suspect_reasons.join(', '))}</td><td class="num">${esc(c.observations)}</td></tr>`).join('')}</table>`
+      : '<div style="color:var(--ok)">Aucune antenne suspecte</div>';
+    draw();
+  };
+
+  $('#cells-suspect').addEventListener('change', draw);
+  await load();
+  timer = setInterval(load, 60000);
+}
+
+/* ---------- Qualité de l'IA : retours de l'administrateur ---------- */
+
+async function renderQuality() {
+  view(`
+    <div class="toolbar"><div><h1>Qualité de l'IA</h1><div class="muted">Avis donnés sur les alertes, précision des détections et réentraînement des modèles</div></div></div>
+    <div id="error" class="error"></div>
+    <div class="kpis" id="q-kpis" style="margin-bottom:18px"></div>
+    <div class="grid-2">
+      <div class="card"><h2>Précision par type d'alerte</h2><div class="table-scroll" id="q-types"></div></div>
+      <div class="card"><h2>Précision par composante du score</h2><div class="table-scroll" id="q-components"></div>
+        <h2 style="margin-top:18px">Modèles ML par téléphone</h2><div class="table-scroll" id="q-models"></div></div>
+    </div>
+    <div class="card section"><h2>Ne plus signaler</h2><div class="table-scroll" id="q-allow"></div></div>
+    <div class="card section"><h2>Derniers avis</h2><div class="table-scroll" id="q-recent"></div></div>`);
+
+  const pct = v => (v === null || v === undefined ? 'N/A' : n(v * 100, 0, ' %'));
+  const load = async () => {
+    let q;
+    try {
+      q = await api('/api/ml/quality');
+    } catch (err) {
+      $('#error').textContent = err.message;
+      return;
+    }
+    const kpi = (label, value) => `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+    $('#q-kpis').innerHTML = [
+      kpi('Alertes évaluées', q.reviews),
+      kpi('Vraies menaces', q.true_positive),
+      kpi('Faux positifs', q.false_positive),
+      kpi('Précision', pct(q.precision)),
+      kpi('Alertes (7 jours)', q.alerts_7d),
+      kpi('Évaluées (7 jours)', q.reviewed_7d),
+    ].join('');
+    const precisionCell = r => `<td class="num" style="color:${barColor(100 - r.precision * 100)}">${pct(r.precision)}</td>`;
+    $('#q-types').innerHTML = q.by_type.length
+      ? `<table><tr><th>Type d'alerte</th><th>Vraies</th><th>Fausses</th><th>Précision</th></tr>${q.by_type.map(r => `
+          <tr><td>${esc(r.type)}</td><td class="num">${r.tp}</td><td class="num">${r.fp}</td>${precisionCell(r)}</tr>`).join('')}</table>`
+      : '<div class="muted">Aucun avis pour l\'instant : donne ton avis depuis la page Alertes.</div>';
+    $('#q-components').innerHTML = q.by_component.length
+      ? `<table><tr><th>Composante principale</th><th>Vraies</th><th>Fausses</th><th>Précision</th></tr>${q.by_component.map(r => `
+          <tr><td>${esc(COMPONENT_LABELS[r.component] ?? r.component)}</td><td class="num">${r.tp}</td><td class="num">${r.fp}</td>${precisionCell(r)}</tr>`).join('')}</table>`
+      : '<div class="muted">Aucun avis</div>';
+    $('#q-models').innerHTML = q.models.length
+      ? `<table><tr><th>Téléphone</th><th>Fenêtres</th><th>Exclues (menaces)</th><th>Renforcées (faux positifs)</th><th>Entraîné</th></tr>${q.models.map(m => `
+          <tr><td>${esc(m.name)}</td><td class="num">${m.windows}${m.active ? '' : ' <span class="muted">(apprentissage)</span>'}</td>
+          <td class="num">${m.excluded}</td><td class="num">${m.fp_windows}</td><td>${esc(ago(m.trained_at))}</td></tr>`).join('')}</table>`
+      : '<div class="muted">Aucun modèle chargé</div>';
+    const typeLabels = { domain: 'Domaine', app: 'Application', cell: 'Antenne' };
+    $('#q-allow').innerHTML = q.allowlist.length
+      ? `<table><tr><th>Type</th><th>Élément</th><th>Ajouté par</th><th>Date</th><th>Motif</th><th></th></tr>${q.allowlist.map(a => `
+          <tr><td>${typeLabels[a.type] ?? esc(a.type)}</td><td>${esc(a.value)}</td><td>${esc(a.by)}</td><td>${esc(dateTime(a.at))}</td><td>${esc(a.reason ?? '')}</td>
+          <td><button class="small secondary" data-allow="${esc(a._id)}">Retirer</button></td></tr>`).join('')}</table>`
+      : '<div class="muted">Liste vide</div>';
+    $('#q-recent').innerHTML = q.recent.length
+      ? `<table><tr><th>Analyse</th><th>Téléphone</th><th>Score</th><th>Avis</th><th>Alertes</th><th>Commentaire</th><th>Par</th></tr>${q.recent.map(f => `
+          <tr><td>${esc(dateTime(f.prediction_ts))}</td><td>${esc(f.device_id)}</td><td class="num">${n(f.risk_score, 0)}</td>
+          <td>${f.verdict === 'true_positive' ? '<span style="color:var(--danger)">Vraie menace</span>' : '<span style="color:var(--ok)">Faux positif</span>'}</td>
+          <td>${(f.alerts ?? []).map(esc).join('<br>')}</td><td>${esc(f.comment)}</td><td>${esc(f.by)}</td></tr>`).join('')}</table>`
+      : '<div class="muted">Aucun avis</div>';
+    $('#error').textContent = '';
+  };
+
+  $('#q-allow').addEventListener('click', async e => {
+    const id = e.target.dataset.allow;
+    if (!id || !confirm('Retirer cet élément ? Il pourra de nouveau être signalé.')) return;
+    try {
+      await api(`/api/allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      $('#error').textContent = err.message;
+    }
+  });
+  await load();
+  timer = setInterval(load, 60000);
+}
+
+/* ---------- Sécurité du compte et journal d'audit ---------- */
+
+async function renderSecurity() {
+  view(`
+    <div class="toolbar"><div><h1>Sécurité</h1><div class="muted">Compte administrateur et journal des actions</div></div></div>
+    <div id="error" class="error"></div>
+    <div class="grid-2">
+      <div class="card">
+        <h2>Double authentification</h2>
+        <div id="totp">Chargement...</div>
+      </div>
+      <div class="card">
+        <h2>Changer le mot de passe</h2>
+        <form id="password-form" class="stack">
+          <input name="current_password" type="password" placeholder="Mot de passe actuel" autocomplete="current-password" required>
+          <input name="new_password" type="password" placeholder="Nouveau mot de passe (12 caractères minimum)" autocomplete="new-password" minlength="12" required>
+          <input name="confirm" type="password" placeholder="Confirmer le nouveau mot de passe" autocomplete="new-password" required>
+          <button class="primary" type="submit">Changer le mot de passe</button>
+          <div class="muted">Toutes les sessions ouvertes seront fermées : il faudra te reconnecter.</div>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Journal d'audit <span class="muted" style="font:500 13px Barlow">200 dernières actions, conservées 180 jours</span></h2>
+      <div class="table-scroll" id="audit"></div>
+    </div>`);
+
+  const loadTotp = async () => {
+    const account = await api('/api/account');
+    $('#totp').innerHTML = account.totp_enabled
+      ? `<p style="color:var(--ok)"><b>Activée</b> : un code est demandé à chaque connexion de <b>${esc(account.username)}</b>.</p>
+         <form id="totp-disable" class="stack">
+           <input name="password" type="password" placeholder="Mot de passe" autocomplete="current-password" required>
+           <input name="code" placeholder="Code actuel (6 chiffres)" inputmode="numeric" maxlength="6" required>
+           <button class="danger" type="submit">Désactiver</button>
+         </form>`
+      : `<p>Désactivée. Avec une application d'authentification (Google Authenticator, Microsoft Authenticator, Aegis…),
+           un code à 6 chiffres sera demandé en plus du mot de passe.</p>
+         <button class="primary" id="totp-setup">Activer la double authentification</button>
+         <div id="totp-steps"></div>`;
+
+    $('#totp-setup')?.addEventListener('click', async () => {
+      const setup = await api('/api/account/2fa/setup', { method: 'POST' });
+      $('#totp-steps').innerHTML = `
+        <ol class="steps">
+          <li>Scanne ce QR code avec ton application d'authentification :<div id="totp-qr" class="qr"></div>
+            <div class="muted" style="word-break:break-all">ou saisis la clé : <b>${esc(setup.secret)}</b></div></li>
+          <li>Saisis le code affiché par l'application :</li>
+        </ol>
+        <form id="totp-enable" class="pairing">
+          <input name="code" placeholder="123456" inputmode="numeric" maxlength="6" required>
+          <button class="primary" type="submit">Confirmer</button>
+        </form>`;
+      new QRCode($('#totp-qr'), { text: setup.uri, width: 180, height: 180 });
+      $('#totp-enable').addEventListener('submit', async e => {
+        e.preventDefault();
+        try {
+          await api('/api/account/2fa/enable', { method: 'POST', body: JSON.stringify({ code: new FormData(e.target).get('code') }) });
+          await loadTotp();
+          await loadAudit();
+        } catch (err) {
+          $('#error').textContent = err.message;
+        }
+      });
+    });
+
+    $('#totp-disable')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const form = new FormData(e.target);
+      try {
+        await api('/api/account/2fa/disable', { method: 'POST', body: JSON.stringify({ password: form.get('password'), code: form.get('code') }) });
+        await loadTotp();
+        await loadAudit();
+      } catch (err) {
+        $('#error').textContent = err.message;
+      }
+    });
+  };
+
+  const loadAudit = async () => {
+    const rows = await api('/api/audit?limit=200');
+    $('#audit').innerHTML = rows.length
+      ? `<table><tr><th>Date</th><th>Compte</th><th>Action</th><th>Cible</th><th>Détail</th><th>Adresse IP</th><th>Résultat</th></tr>${rows.map(r => `
+          <tr>
+            <td>${esc(dateTime(r.at))}</td>
+            <td>${esc(r.actor ?? '')}</td>
+            <td>${esc(r.action)}</td>
+            <td>${esc(r.target ?? '')}</td>
+            <td>${esc(r.details ?? '')}</td>
+            <td class="num">${esc(r.ip ?? '')}</td>
+            <td><span class="badge" style="color:var(${r.ok ? '--ok' : '--danger'})">${r.ok ? 'réussi' : 'refusé'}</span></td>
+          </tr>`).join('')}</table>`
+      : '<div class="muted">Aucune action enregistrée</div>';
+  };
+
+  $('#password-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    if (form.get('new_password') !== form.get('confirm')) {
+      $('#error').textContent = 'Les deux nouveaux mots de passe ne sont pas identiques';
+      return;
+    }
+    try {
+      await api('/api/account/password', { method: 'POST', body: JSON.stringify({ current_password: form.get('current_password'), new_password: form.get('new_password') }) });
+      alert('Mot de passe changé. Reconnecte-toi avec le nouveau mot de passe.');
+      logout();
+    } catch (err) {
+      $('#error').textContent = err.message;
+    }
+  });
+
+  try {
+    await Promise.all([loadTotp(), loadAudit()]);
+  } catch (err) {
+    $('#error').textContent = err.message;
+  }
+}
+
 /* ---------- Alertes (tous les téléphones) ---------- */
 
 async function renderAlerts() {
@@ -1137,13 +1499,14 @@ async function renderAlerts() {
       const names = Object.fromEntries(devices.map(d => [d._id, d.name || d._id]));
       const alerts = predictions.filter(p => p.risk_class && p.risk_class !== 'Normal');
       $('#alerts').innerHTML = alerts.length
-        ? `<table><tr><th>Date</th><th>Téléphone</th><th>Score</th><th>Classe</th><th>Alertes</th></tr>${alerts.map(p => `
+        ? `<table><tr><th>Date</th><th>Téléphone</th><th>Score</th><th>Classe</th><th>Alertes</th><th>Avis</th></tr>${alerts.map(p => `
             <tr>
               <td>${dateTime(p.timestamp)}</td>
               <td><a href="#/device/${encodeURIComponent(p.device_id)}">${esc(names[p.device_id] ?? p.device_id)}</a></td>
               <td class="num">${Math.round(p.risk_score)}</td>
               <td><span class="badge" style="color:${classColor(p.risk_class)}">${esc(p.risk_class)}</span></td>
               <td>${(p.alerts ?? []).map(esc).join('<br>')}</td>
+              <td class="verdict" data-device="${esc(p.device_id)}" data-id="${esc(p.local_id)}">${verdictHtml(p.feedback)}</td>
             </tr>`).join('')}</table>`
         : '<div style="color:var(--ok)">Aucune alerte sur les dernières 24 h</div>';
       $('#error').textContent = '';
@@ -1151,8 +1514,67 @@ async function renderAlerts() {
       $('#error').textContent = err.message;
     }
   };
+  $('#alerts').addEventListener('click', async e => {
+    const button = e.target.closest('button[data-verdict]');
+    if (!button) return;
+    const cell = button.closest('.verdict');
+    const ref = { device_id: cell.dataset.device, local_id: cell.dataset.id };
+    try {
+      if (button.dataset.verdict === 'cancel') {
+        await api(`/api/feedback?${qs(ref)}`, { method: 'DELETE' });
+      } else if (button.dataset.verdict === 'false_positive') {
+        if (!await falsePositiveDialog(ref)) return;
+      } else {
+        await api('/api/feedback', { method: 'POST', body: JSON.stringify({ ...ref, verdict: 'true_positive' }) });
+      }
+      await load();
+    } catch (err) {
+      $('#error').textContent = err.message;
+    }
+  });
   await load();
   timer = setInterval(load, REFRESH_MS);
+}
+
+function verdictHtml(verdict) {
+  if (verdict === 'true_positive') return '<span class="badge" style="color:var(--danger)">Vraie menace</span> <button class="link" data-verdict="cancel">annuler</button>';
+  if (verdict === 'false_positive') return '<span class="badge" style="color:var(--ok)">Faux positif</span> <button class="link" data-verdict="cancel">annuler</button>';
+  return '<div class="verdict-buttons"><button class="small danger" data-verdict="true_positive">Vraie menace</button><button class="small secondary" data-verdict="false_positive">Faux positif</button></div>';
+}
+
+// Faux positif : commentaire + éléments à ne plus signaler (domaines, applications, antenne de cette analyse)
+async function falsePositiveDialog(ref) {
+  const found = await api(`/api/feedback/entities?${qs(ref)}`);
+  const labels = { domain: 'Domaines', app: 'Applications', cell: 'Antenne' };
+  const groups = Object.entries(found).filter(([, values]) => values.length);
+  const overlay = document.createElement('div');
+  overlay.className = 'overlay';
+  overlay.innerHTML = `
+    <form class="card dialog stack">
+      <h2>Marquer comme faux positif</h2>
+      <div class="muted">Le modèle ML apprendra que cette situation est normale (réentraînement automatique).</div>
+      ${groups.length ? `<div><b>Ne plus signaler (toute la flotte) :</b>${groups.map(([type, values]) => `
+        <div class="muted" style="margin-top:8px">${labels[type]}</div>
+        ${values.map(v => `<label class="check"><input type="checkbox" data-type="${type}" value="${esc(v)}"> ${esc(v)}</label>`).join('')}`).join('')}</div>` : ''}
+      <input name="comment" placeholder="Commentaire (facultatif)" maxlength="500">
+      <div class="error" data-error></div>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close>Annuler</button><button class="primary" type="submit">Confirmer</button></div>
+    </form>`;
+  document.body.appendChild(overlay);
+  return new Promise(resolve => {
+    const close = value => { overlay.remove(); resolve(value); };
+    overlay.querySelector('[data-close]').addEventListener('click', () => close(false));
+    overlay.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault();
+      const allow = [...overlay.querySelectorAll('input[type=checkbox]:checked')].map(c => ({ type: c.dataset.type, value: c.value }));
+      try {
+        await api('/api/feedback', { method: 'POST', body: JSON.stringify({ ...ref, verdict: 'false_positive', allow, comment: e.target.comment.value }) });
+        close(true);
+      } catch (err) {
+        overlay.querySelector('[data-error]').textContent = err.message;
+      }
+    });
+  });
 }
 
 route();

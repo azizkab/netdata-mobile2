@@ -25,7 +25,10 @@ from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import OneClassSVM
 
+import cells
 import domain_model
+import feedback
+import threats
 from db import get_db, init_db
 
 WINDOW = "1min"
@@ -50,6 +53,16 @@ SIGNALING_COUNTS = ["rrc_message_rate", "cell_reselection_count", "handover_coun
 ALL_COLUMNS = FEATURES + TEST_FEATURES + ["storage_usage", "battery_level", "battery_drain_per_hour", "downgrade_count",
                                           "downgrade_2g_count", "out_of_service_count", "registration_denied_count"]
 ZERO_FILL = ["dns_query_rate", "unique_domains"] + SIGNALING_COUNTS
+
+FEATURE_LABELS = {
+    "cpu_usage": ("Utilisation CPU", "%"), "ram_usage": ("Utilisation RAM", "%"),
+    "battery_temperature": ("Température batterie", "°C"), "cpu_temperature": ("Température CPU", "°C"),
+    "bytes_per_second": ("Trafic réseau", "o/s"), "dns_query_rate": ("Requêtes DNS", "/min"),
+    "failed_dns_ratio": ("Taux d'échec DNS", ""), "unique_domains": ("Domaines contactés", "/min"),
+    "domain_entropy": ("Entropie des domaines", ""), "signal_dbm": ("Signal mobile", "dBm"),
+    "rrc_message_rate": ("Événements radio", "/min"), "rrc_failure_ratio": ("Échecs radio", ""),
+    "cell_reselection_count": ("Resélections de cellule", "/min"), "handover_count": ("Handovers", "/min"),
+}
 
 # Référence adaptative : sens de l'écart surveillé, écart minimal significatif, libellé
 BASELINE = {
@@ -279,14 +292,24 @@ def get_models(db, device_id, now_ms):
     windows = history_windows(data, last - pd.Timedelta(seconds=CURRENT_SECONDS)) if last is not None else pd.DataFrame()
     m = {"trained_at": now_ms, "n": len(windows)}
 
+    # Retours de l'administrateur : vraies menaces exclues de la « normale », faux positifs renforcés
+    if len(windows):
+        tp, fp = feedback.labeled_intervals(db, device_id, now_ms - TRAINING_HISTORY_HOURS * 3600 * 1000)
+        ms = windows.index.astype("datetime64[ms]").astype("int64")
+        in_any = lambda intervals: np.array([any(a <= t <= b for a, b in intervals) for t in ms], dtype=bool)
+        excluded, reinforced = in_any(tp), in_any(fp) if fp else np.zeros(len(windows), dtype=bool)
+        windows = windows[~excluded]
+        weights = np.where(reinforced[~excluded], feedback.FP_WEIGHT, 1.0)
+        m.update(n=len(windows), excluded=int(excluded.sum()), fp_windows=int(reinforced[~excluded].sum()))
+
     if len(windows) >= MIN_TRAINING_WINDOWS:
         X = windows[FEATURES].astype(float)
         medians = X.median()
         X = X.fillna(medians).fillna(0)
         scaler = StandardScaler().fit(X)
         Xs = scaler.transform(X)
-        iso = IsolationForest(n_estimators=200, contamination=0.02, random_state=42).fit(Xs)
-        svm = OneClassSVM(nu=0.02, gamma="scale").fit(Xs)
+        iso = IsolationForest(n_estimators=200, contamination=0.02, random_state=42).fit(Xs, sample_weight=weights)
+        svm = OneClassSVM(nu=0.02, gamma="scale").fit(Xs, sample_weight=weights)
         m.update(scaler=scaler, iso=iso, svm=svm, medians=medians,
                  iso_train=iso.score_samples(Xs), svm_train=svm.score_samples(Xs))
 
@@ -304,12 +327,49 @@ def ml_analysis(models, current):
     svm_score = models["svm"].score_samples(xs)[0]
     # Part des fenêtres d'entraînement plus "normales" que l'état actuel (0,5 = médiane, 1 = le plus anormal)
     rank = ((models["iso_train"] > iso_score).mean() + (models["svm_train"] > svm_score).mean()) / 2
+    score = max(0.0, (rank - 0.5) / 0.5) * 100
     return {
-        "score": round(max(0.0, (rank - 0.5) / 0.5) * 100, 1),
+        "score": round(score, 1),
+        "explanation": explain(models, x, score),
         "isolation_forest_anomaly": bool(models["iso"].predict(xs)[0] == -1),
         "one_class_svm_anomaly": bool(models["svm"].predict(xs)[0] == -1),
         "training_windows": models["n"],
     }
+
+
+def explain(models, x, score):
+    """Part de chaque caractéristique dans le score ML (approximation de Shapley, les deux modèles sont réévalués) :
+    moyenne de (a) la baisse du score quand on remet cette caractéristique à sa valeur habituelle et
+    (b) le score obtenu quand elle seule est anormale ; parts ramenées au total du score."""
+    if score <= 0:
+        return []
+    n = len(FEATURES)
+    current = x.to_numpy(dtype=float)[0]
+    usual = models["medians"].reindex(FEATURES).fillna(0).to_numpy(dtype=float)
+    without = np.tile(current, (n, 1))
+    np.fill_diagonal(without, usual)
+    alone = np.tile(usual, (n, 1))
+    np.fill_diagonal(alone, current)
+    rows = np.vstack([without, alone, usual[None, :]])
+    xs = models["scaler"].transform(pd.DataFrame(rows, columns=FEATURES))
+    iso = models["iso"].score_samples(xs)
+    svm = models["svm"].score_samples(xs)
+    rank = ((models["iso_train"][None, :] > iso[:, None]).mean(axis=1)
+            + (models["svm_train"][None, :] > svm[:, None]).mean(axis=1)) / 2
+    scores = np.maximum(0.0, (rank - 0.5) / 0.5) * 100
+    raw = np.maximum(0.0, 0.5 * (score - scores[:n]) + 0.5 * (scores[n:2 * n] - scores[-1]))
+    if raw.sum() <= 0:
+        return []
+    share = raw / raw.sum() * score
+    mean, std = models["scaler"].mean_, np.where(models["scaler"].scale_ > 0, models["scaler"].scale_, 1)
+    out = []
+    for i, col in enumerate(FEATURES):
+        if share[i] >= 1:
+            label, unit = FEATURE_LABELS[col]
+            out.append({"feature": col, "label": label, "unit": unit, "value": round(float(current[i]), 3),
+                        "usual": round(float(usual[i]), 3), "z": round(float((current[i] - mean[i]) / std[i]), 1),
+                        "contribution": round(float(share[i]), 1)})
+    return sorted(out, key=lambda r: r["contribution"], reverse=True)[:5]
 
 
 def baseline_analysis(recent, current):
@@ -442,6 +502,27 @@ def behavioral_analysis(history, current, dns_now, classified):
     return min(score, 100), alerts
 
 
+def advanced_analysis(hits, beacons, tunnels, apps):
+    """Menaces réseau avancées : ajoutées au score comportemental."""
+    score, alerts = 0, []
+    for h in hits:
+        score += 40
+        alerts.append(f"Domaine présent dans la liste de menaces {' et '.join(h['sources'])} : {h['domain']}"
+                      + (f" ({h['app']})" if h['app'] else ""))
+    for b in beacons:
+        score += 30
+        alerts.append(f"Communication périodique suspecte (C2) vers {b['domain']} : toutes les {b['interval_s']:.0f} s"
+                      + (f" ({b['app']})" if b['app'] else ""))
+    for t in tunnels:
+        score += 35
+        alerts.append(f"DNS tunneling probable via {t['domain']} : {t['subdomains']} sous-domaines aléatoires en "
+                      f"{threats.TUNNEL_WINDOW_MINUTES} min" + (f" ({t['app']})" if t['app'] else ""))
+    for a in apps:
+        score += 20
+        alerts.append(f"{a['type']} : {a['app']}, {a['detail']}")
+    return min(score, 100), alerts
+
+
 def url_analysis(classified):
     suspicious = sorted((r for r in classified if r["score"] >= 50), key=lambda r: r["score"], reverse=True)
     return (suspicious[0]["score"] if suspicious else 0), suspicious[:10]
@@ -537,10 +618,35 @@ def analyze_device(db, device_id, now_ms=None):
     models = get_models(db, device_id, now_ms)
     ml = ml_analysis(models, current)
     baseline = baseline_analysis(history.tail(60), current)
-    classified = classify_domains(sliced["dns"])
+    allow = feedback.get_allowlist(db)
+    classified = [r for r in classify_domains(sliced["dns"]) if not feedback.domain_allowed(r["domain"], allow)]
     behavioral_score, behavioral_alerts = behavioral_analysis(history, current, sliced["dns"], classified)
+
+    # Menaces réseau avancées
+    whitelist = get_domain_model().whitelist if get_domain_model() else set()
+    hits = threats.intel_hits(sliced["dns"], whitelist)
+    beacons = threats.beaconing(data["dns"], last, whitelist)
+    tunnels = threats.dns_tunnels(data["dns"], last, whitelist)
+    apps = threats.app_anomalies(db, device_id, now_ms)
+    # Domaines et applications que l'administrateur a marqués « ne plus signaler »
+    hits = [h for h in hits if not feedback.domain_allowed(h["domain"], allow)]
+    beacons = [b for b in beacons if not feedback.domain_allowed(b["domain"], allow)]
+    tunnels = [t for t in tunnels if not feedback.domain_allowed(t["domain"], allow)]
+    apps = [a for a in apps if a["app"] not in allow["app"]]
+    advanced_score, advanced_alerts = advanced_analysis(hits, beacons, tunnels, apps)
+    behavioral_score = min(100, behavioral_score + advanced_score)
+    behavioral_alerts += advanced_alerts
+    listed = {h["domain"]: h for h in hits}
+    for r in classified:
+        if r["domain"] in listed:
+            r.update(score=100, **{"class": "liste de menaces (" + ", ".join(listed[r["domain"]]["sources"]) + ")"})
     url_score, suspicious = url_analysis(classified)
     mobile_score, mobile_alerts = mobile_analysis(current)
+
+    # Détection de fausses antennes (registre des antennes de la flotte)
+    cell_score, cell_alerts, cell_detail = cells.analyze(db, device_id, now_ms, allow["cell"])
+    mobile_score = min(100, mobile_score + cell_score)
+    mobile_alerts += cell_alerts
 
     # Composante ML : modèles entraînés + référence adaptative (ou ce qui est disponible)
     if ml and baseline:
@@ -579,6 +685,13 @@ def analyze_device(db, device_id, now_ms=None):
         "domain_model": "pré-entraîné" if get_domain_model() else "non entraîné (heuristique)",
         "alerts": alerts,
         "suspicious_domains": suspicious,
+        "threats": {"intel": threats.feeds_status(), "intel_hits": hits, "beacons": beacons,
+                    "tunnels": tunnels, "apps": apps},
+        "cells": cell_detail,
+        "explanation": {
+            "contributions": {k: round(components[k] * WEIGHTS[k], 1) for k in WEIGHTS},
+            "ml_features": (ml or {}).get("explanation", []),
+        },
         "predictions": predictions(data["sys"], history),
         "features": {col: clean(current.get(col))
                      for col in FEATURES + TEST_FEATURES + SIGNALING_COUNTS + ["battery_drain_per_hour"]},
@@ -643,6 +756,7 @@ def _worker():
 
 def start_worker():
     threading.Thread(target=_worker, daemon=True).start()
+    threats.start_feeds_updater()
 
 
 if __name__ == "__main__":

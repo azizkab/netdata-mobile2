@@ -36,6 +36,13 @@ def init_db():
     db.users.create_index("username", unique=True)
     # Codes d'association supprimés automatiquement par MongoDB après expiration
     db.pairing_codes.create_index("expires_at", expireAfterSeconds=0)
+    # Journal d'audit conservé 180 jours
+    db.audit_log.create_index("at", expireAfterSeconds=180 * 86400)
+    # Registre des antennes (détection de fausses antennes)
+    db.cell_registry.create_index([("lat", ASCENDING), ("lon", ASCENDING)])
+    db.cell_registry.create_index("last_seen")
+    # Avis de l'administrateur sur les alertes
+    db.feedback.create_index([("device_id", ASCENDING), ("window_end", DESCENDING)])
 
     username = os.environ.get("ADMIN_USERNAME")
     password = os.environ.get("ADMIN_PASSWORD")

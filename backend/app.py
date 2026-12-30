@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import pandas as pd
+import pyotp
 from flask import Flask, Response, jsonify, request, send_file
 from flask_jwt_extended import (
     JWTManager,
@@ -19,14 +20,19 @@ from flask_jwt_extended import (
     verify_jwt_in_request,
 )
 from pymongo.errors import BulkWriteError
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
+import analysis
+import feedback
 from analysis import request_analysis, run_all, start_worker
+from cells import registry_list
 from db import SYNC_COLLECTIONS, get_db, init_db
 
 PAIRING_CODE_MINUTES = 10
 PAIRING_MAX_FAILURES = 10          # essais ratés autorisés par adresse IP...
 PAIRING_FAILURE_WINDOW = 600       # ...sur 10 minutes
+LOGIN_MAX_FAILURES = 5             # connexions ratées autorisées par adresse IP sur 10 minutes
+MIN_PASSWORD_LENGTH = 12
 
 # Distribution de l'application (APK publié depuis le dashboard)
 RELEASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "releases")
@@ -67,15 +73,42 @@ def device_revoked(device_id):
     return device is None or device.get("revoked", False)
 
 
+def user_claims(user):
+    """Revendications d'un compte administrateur ; tv change à chaque changement de mot de passe."""
+    return {"role": "user", "tv": user.get("token_version", 0)}
+
+
+def token_outdated(claims):
+    """Jeton émis avant le dernier changement de mot de passe (ou compte supprimé)."""
+    user = get_db().users.find_one({"username": get_jwt_identity()}, {"token_version": 1})
+    return user is None or claims.get("tv", 0) != user.get("token_version", 0)
+
+
 def admin_required(fn):
     """Route réservée aux comptes utilisateurs (dashboard, consultation) : refusée aux jetons de téléphone."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         verify_jwt_in_request()
-        if is_device_token(get_jwt()):
+        claims = get_jwt()
+        if is_device_token(claims):
             return {"error": "Accès réservé à l'administrateur"}, 403
+        if token_outdated(claims):
+            return {"msg": "Session expirée"}, 401
         return fn(*args, **kwargs)
     return wrapper
+
+
+def audit(action, target=None, details=None, actor=None, ok=True):
+    """Journal d'audit : qui a fait quoi, quand et depuis quelle adresse (conservé 180 jours)."""
+    if actor is None:
+        try:
+            actor = get_jwt_identity()
+        except Exception:  # noqa: BLE001 - requête sans jeton (connexion, association)
+            actor = None
+    get_db().audit_log.insert_one({
+        "at": datetime.now(timezone.utc), "actor": actor, "ip": client_ip(), "action": action,
+        "target": target, "details": details, "ok": ok,
+    })
 
 
 # Limitation des essais de code d'association (protection contre les essais au hasard)
@@ -86,11 +119,59 @@ def client_ip():
     return request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
 
 
-def too_many_failures(ip):
+def too_many_failures(ip, failures=None, limit=PAIRING_MAX_FAILURES):
+    failures = _pairing_failures if failures is None else failures
     now = time.time()
-    attempts = [t for t in _pairing_failures.get(ip, []) if now - t < PAIRING_FAILURE_WINDOW]
-    _pairing_failures[ip] = attempts
-    return len(attempts) >= PAIRING_MAX_FAILURES
+    attempts = [t for t in failures.get(ip, []) if now - t < PAIRING_FAILURE_WINDOW]
+    failures[ip] = attempts
+    return len(attempts) >= limit
+
+
+_login_failures = {}
+
+
+# ---------------------------------------------------------------------------
+# En-têtes de sécurité HTTP
+# ---------------------------------------------------------------------------
+
+def inline_script_hashes():
+    """Empreintes des scripts intégrés aux pages HTML (autorisés un par un par la politique CSP)."""
+    import base64
+    import re
+    hashes = []
+    for name in ("index.html", "install.html"):
+        path = os.path.join(app.static_folder, name)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8", newline="") as f:
+            # le navigateur calcule l'empreinte après conversion des fins de ligne Windows (CRLF) en LF
+            for script in re.findall(r"<script>(.*?)</script>", f.read().replace("\r\n", "\n"), re.S):
+                digest = hashlib.sha256(script.encode("utf-8")).digest()
+                hashes.append(f"'sha256-{base64.b64encode(digest).decode()}'")
+    return " ".join(hashes)
+
+
+CSP = (
+    "default-src 'self'; "
+    f"script-src 'self' https://cdnjs.cloudflare.com {inline_script_hashes()}; "
+    "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
+    "img-src 'self' data: blob: https://tile.openstreetmap.org https://cdnjs.cloudflare.com; "
+    "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+    "form-action 'self'; frame-ancestors 'none'"
+)
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if response.mimetype == "text/html":
+        response.headers["Content-Security-Policy"] = CSP
+    if request.headers.get("X-Forwarded-Proto") == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +254,7 @@ def app_upload():
     }
     with open(RELEASE_META_PATH, "w", encoding="utf-8") as f:
         json.dump(info, f)
+    audit("publication de l'application", details=f"version {version}")
     return info
 
 
@@ -184,16 +266,33 @@ def health():
 
 @app.post("/api/auth/login")
 def login():
+    ip = client_ip()
+    if too_many_failures(ip, _login_failures, LOGIN_MAX_FAILURES):
+        return {"error": "Trop d'essais, réessaie dans quelques minutes"}, 429
+
     body = request.get_json(silent=True) or {}
-    user = get_db().users.find_one({"username": body.get("username")})
-    if not user or not check_password_hash(user["password_hash"], body.get("password", "")):
+    username = str(body.get("username") or "")[:100]
+    user = get_db().users.find_one({"username": username})
+    if not user or not check_password_hash(user["password_hash"], str(body.get("password", ""))):
+        _login_failures.setdefault(ip, []).append(time.time())
+        audit("connexion", details="identifiants invalides", actor=username or None, ok=False)
         return {"error": "Identifiants invalides"}, 401
 
-    identity = user["username"]
-    claims = {"role": "user"}
+    # Double authentification : code à 6 chiffres de l'application d'authentification
+    if user.get("totp_enabled"):
+        code = str(body.get("code") or "").strip()
+        if not code:
+            return {"error": "Code de vérification requis", "totp_required": True}, 401
+        if not pyotp.TOTP(user["totp_secret"]).verify(code, valid_window=1):
+            _login_failures.setdefault(ip, []).append(time.time())
+            audit("connexion", details="code de vérification invalide", actor=username, ok=False)
+            return {"error": "Code de vérification invalide", "totp_required": True}, 401
+
+    audit("connexion", actor=username)
+    claims = user_claims(user)
     return {
-        "access_token": create_access_token(identity=identity, additional_claims=claims),
-        "refresh_token": create_refresh_token(identity=identity, additional_claims=claims),
+        "access_token": create_access_token(identity=username, additional_claims=claims),
+        "refresh_token": create_refresh_token(identity=username, additional_claims=claims),
     }
 
 
@@ -208,7 +307,95 @@ def refresh():
             identity=get_jwt_identity(),
             additional_claims={"role": "device", "device_id": claims["device_id"]},
         )}
-    return {"access_token": create_access_token(identity=get_jwt_identity(), additional_claims={"role": "user"})}
+    if token_outdated(claims):
+        return {"msg": "Session expirée"}, 401
+    user = get_db().users.find_one({"username": get_jwt_identity()})
+    return {"access_token": create_access_token(identity=get_jwt_identity(), additional_claims=user_claims(user))}
+
+
+# ---------------------------------------------------------------------------
+# Compte administrateur : mot de passe, double authentification, journal
+# ---------------------------------------------------------------------------
+
+def current_user():
+    return get_db().users.find_one({"username": get_jwt_identity()})
+
+
+@app.get("/api/account")
+@admin_required
+def account():
+    user = current_user()
+    return {"username": user["username"], "totp_enabled": bool(user.get("totp_enabled"))}
+
+
+@app.post("/api/account/password")
+@admin_required
+def change_password():
+    body = request.get_json(silent=True) or {}
+    user = current_user()
+    new = str(body.get("new_password") or "")
+    if not check_password_hash(user["password_hash"], str(body.get("current_password") or "")):
+        audit("changement de mot de passe", details="mot de passe actuel incorrect", ok=False)
+        return {"error": "Mot de passe actuel incorrect"}, 400
+    if len(new) < MIN_PASSWORD_LENGTH:
+        return {"error": f"Le nouveau mot de passe doit faire au moins {MIN_PASSWORD_LENGTH} caractères"}, 400
+    if check_password_hash(user["password_hash"], new):
+        return {"error": "Le nouveau mot de passe doit être différent de l'actuel"}, 400
+    # token_version + 1 : toutes les sessions ouvertes avec l'ancien mot de passe sont fermées
+    get_db().users.update_one({"_id": user["_id"]}, {
+        "$set": {"password_hash": generate_password_hash(new)}, "$inc": {"token_version": 1}})
+    audit("changement de mot de passe")
+    return {"ok": True}
+
+
+@app.post("/api/account/2fa/setup")
+@admin_required
+def totp_setup():
+    """Nouveau secret (en attente de confirmation par un premier code valide)."""
+    user = current_user()
+    secret = pyotp.random_base32()
+    get_db().users.update_one({"_id": user["_id"]}, {"$set": {"totp_pending": secret}})
+    uri = pyotp.TOTP(secret).provisioning_uri(name=user["username"], issuer_name="NetData Supervision")
+    return {"secret": secret, "uri": uri}
+
+
+@app.post("/api/account/2fa/enable")
+@admin_required
+def totp_enable():
+    user = current_user()
+    code = str((request.get_json(silent=True) or {}).get("code") or "").strip()
+    secret = user.get("totp_pending")
+    if not secret or not pyotp.TOTP(secret).verify(code, valid_window=1):
+        return {"error": "Code invalide : vérifie l'heure du téléphone et réessaie"}, 400
+    get_db().users.update_one({"_id": user["_id"]}, {
+        "$set": {"totp_secret": secret, "totp_enabled": True}, "$unset": {"totp_pending": ""}})
+    audit("double authentification activée")
+    return {"ok": True}
+
+
+@app.post("/api/account/2fa/disable")
+@admin_required
+def totp_disable():
+    body = request.get_json(silent=True) or {}
+    user = current_user()
+    if not user.get("totp_enabled"):
+        return {"ok": True}
+    if not check_password_hash(user["password_hash"], str(body.get("password") or "")) \
+            or not pyotp.TOTP(user["totp_secret"]).verify(str(body.get("code") or "").strip(), valid_window=1):
+        audit("double authentification désactivée", details="mot de passe ou code invalide", ok=False)
+        return {"error": "Mot de passe ou code invalide"}, 400
+    get_db().users.update_one({"_id": user["_id"]}, {
+        "$set": {"totp_enabled": False}, "$unset": {"totp_secret": "", "totp_pending": ""}})
+    audit("double authentification désactivée")
+    return {"ok": True}
+
+
+@app.get("/api/audit")
+@admin_required
+def audit_log():
+    limit = min(request.args.get("limit", 200, type=int), 1000)
+    docs = get_db().audit_log.find({}, {"_id": 0}).sort("at", -1).limit(limit)
+    return jsonify([{**d, "at": d["at"].isoformat()} for d in docs])
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +423,7 @@ def pairing_code():
         "expires_at": expires,
         "used": False,
     })
+    audit("code d'association créé", details=(str(body.get("name") or "").strip()[:60]) or None)
     return {"code": code, "expires_at": expires.isoformat(), "expires_in": PAIRING_CODE_MINUTES * 60}
 
 
@@ -369,6 +557,7 @@ def rename_device(device_id):
     result = get_db().devices.update_one({"_id": device_id}, {"$set": {"name": name}})
     if result.matched_count == 0:
         return {"error": "Téléphone inconnu"}, 404
+    audit("téléphone renommé", target=device_id, details=name)
     return {"device_id": device_id, "name": name}
 
 
@@ -378,6 +567,7 @@ def revoke_device(device_id):
     result = get_db().devices.update_one({"_id": device_id}, {"$set": {"revoked": True}})
     if result.matched_count == 0:
         return {"error": "Téléphone inconnu"}, 404
+    audit("téléphone révoqué", target=device_id)
     return {"device_id": device_id, "revoked": True}
 
 
@@ -390,6 +580,8 @@ def delete_device(device_id):
         return {"error": "Téléphone inconnu"}, 404
     deleted = {name: db[name].delete_many({"device_id": device_id}).deleted_count for name in SYNC_COLLECTIONS}
     db.risk_live.delete_one({"_id": device_id})
+    db.feedback.delete_many({"device_id": device_id})
+    audit("téléphone supprimé", target=device_id, details=f"{sum(deleted.values())} enregistrement(s) effacé(s)")
     return {"device_id": device_id, "deleted": deleted}
 
 
@@ -474,3 +666,96 @@ def analysis_latest():
     if not doc:
         return {"error": "Aucune analyse disponible"}, 404
     return jsonify(doc)
+
+
+@app.get("/api/cells")
+@admin_required
+def cells_list():
+    """Registre des antennes vues par la flotte (suspect=1 : seulement les antennes signalées)."""
+    return jsonify(registry_list(get_db(), suspect_only=request.args.get("suspect") == "1"))
+
+
+# ---------------------------------------------------------------------------
+# Retour de l'administrateur sur les alertes et qualité des détections
+# ---------------------------------------------------------------------------
+
+@app.post("/api/feedback")
+@admin_required
+def give_feedback():
+    """Avis sur une analyse : vraie menace ou faux positif (+ éléments à ne plus signaler)."""
+    body = request.get_json(silent=True) or {}
+    device_id, local_id, verdict = body.get("device_id"), body.get("local_id"), body.get("verdict")
+    if verdict not in feedback.VERDICTS:
+        return {"error": "Avis invalide"}, 400
+    db = get_db()
+    pred = db.ml_predictions.find_one({"device_id": device_id, "local_id": local_id, "kind": "risk"}, {"_id": 0})
+    if not pred:
+        return {"error": "Analyse introuvable"}, 404
+
+    # Seuls les éléments réellement mis en cause dans cette analyse peuvent être ajoutés à la liste
+    allowed = feedback.entities(pred) if verdict == "false_positive" else {}
+    allow = [a for a in body.get("allow") or []
+             if isinstance(a, dict) and a.get("value") in allowed.get(a.get("type"), [])]
+    actor = get_jwt_identity()
+    now = datetime.now(timezone.utc)
+    contributions = (pred.get("explanation") or {}).get("contributions") or pred.get("components") or {}
+    db.feedback.replace_one({"_id": f"{device_id}:{local_id}"}, {
+        "device_id": device_id, "local_id": local_id, "verdict": verdict,
+        "comment": str(body.get("comment") or "")[:500],
+        "prediction_ts": pred["timestamp"], "window_start": pred.get("window_start", pred["timestamp"] - 60_000),
+        "window_end": pred.get("window_end", pred["timestamp"]),
+        "risk_score": pred.get("risk_score"), "risk_class": pred.get("risk_class"), "alerts": pred.get("alerts", []),
+        "alert_types": sorted({feedback.alert_type(a) for a in pred.get("alerts", [])}),
+        "main_component": max(contributions, key=contributions.get) if contributions else None,
+        "allow": allow, "by": actor, "at": now.isoformat(),
+    }, upsert=True)
+    db.ml_predictions.update_many({"device_id": device_id, "local_id": local_id}, {"$set": {"feedback": verdict}})
+    for a in allow:
+        db.allowlist.update_one({"_id": f"{a['type']}:{a['value']}"}, {"$setOnInsert": {
+            "type": a["type"], "value": a["value"], "by": actor, "at": now.isoformat(),
+            "reason": f"faux positif du {datetime.fromtimestamp(pred['timestamp'] / 1000, timezone.utc):%d/%m/%Y %H:%M} UTC"}}, upsert=True)
+    feedback.invalidate()
+    analysis._models.pop(device_id, None)   # réentraînement à la prochaine analyse
+    audit("avis sur une alerte", device_id, f"{verdict} ({local_id})" + (f", ne plus signaler : {', '.join(a['value'] for a in allow)}" if allow else ""))
+    return {"ok": True, "allowed": allow}
+
+
+@app.delete("/api/feedback")
+@admin_required
+def cancel_feedback():
+    device_id, local_id = request.args.get("device_id"), request.args.get("local_id")
+    db = get_db()
+    if not db.feedback.delete_one({"_id": f"{device_id}:{local_id}"}).deleted_count:
+        return {"error": "Aucun avis à annuler"}, 404
+    db.ml_predictions.update_many({"device_id": device_id, "local_id": local_id}, {"$unset": {"feedback": ""}})
+    analysis._models.pop(device_id, None)
+    audit("annulation d'un avis", device_id, local_id)
+    return {"ok": True}
+
+
+@app.get("/api/feedback/entities")
+@admin_required
+def feedback_entities():
+    """Éléments d'une analyse qui peuvent être ajoutés à la liste « ne plus signaler »."""
+    pred = get_db().ml_predictions.find_one({"device_id": request.args.get("device_id"),
+                                             "local_id": request.args.get("local_id"), "kind": "risk"}, {"_id": 0})
+    if not pred:
+        return {"error": "Analyse introuvable"}, 404
+    return feedback.entities(pred)
+
+
+@app.get("/api/ml/quality")
+@admin_required
+def ml_quality():
+    return jsonify(feedback.quality(get_db(), dict(analysis._models)))
+
+
+@app.delete("/api/allowlist/<path:entry_id>")
+@admin_required
+def allowlist_delete(entry_id):
+    if not get_db().allowlist.delete_one({"_id": entry_id}).deleted_count:
+        return {"error": "Élément introuvable"}, 404
+    feedback.invalidate()
+    audit("retrait de la liste « ne plus signaler »", entry_id)
+    return {"ok": True}
+
