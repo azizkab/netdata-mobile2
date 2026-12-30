@@ -6,6 +6,7 @@ import { insert, saveDeviceInfo } from '../database/db';
 import { autoSync, SYNC_INTERVAL_MS, getLastRisk, RiskReport } from './sync';
 import FlowMonitor from '../native/FlowMonitor';
 import SignalingMonitor from '../native/SignalingMonitor';
+import { runAutoSiteTests } from './siteTests';
 
 export const COLLECT_INTERVAL_MS = 10000;
 const GPS_INTERVAL_MS = 5000;
@@ -267,6 +268,9 @@ export const collectOnce = async () => {
 
   await collectFlows();
   await collectSignaling();
+
+  // Tests automatiques des sites favoris (toutes les 15 min si activés), sans bloquer la collecte
+  runAutoSiteTests().catch(e => console.warn('Tests de sites :', e));
 };
 
 export const startCollector = () => {
@@ -315,4 +319,4 @@ export const stopBackground = async () => {
   await NativeModules.CollectorService.stop();
 };
 
-export const isBackgroundRunning = (): Promise<boolean> => NativeModules.CollectorService.isRunning();
+export const isBackgroundRunning = (): Promise<boolean> => NativeModules.CollectorService.isRunning();

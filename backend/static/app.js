@@ -576,6 +576,11 @@ async function renderDevice(id) {
       <div class="card"><h2>Tests réseau actifs</h2><div class="table-scroll" id="tests"></div></div>
     </div>
 
+    <div class="card section">
+      <h2>Tests de sites <span class="muted" style="font:500 13px Barlow">lancés depuis l'app (manuels ou automatiques)</span></h2>
+      <div class="table-scroll" id="site-tests"></div>
+    </div>
+
     <div class="grid-2">
       <div class="card"><h2>Domaines les plus contactés – 1 h</h2><div class="table-scroll" id="top-domains"></div></div>
       <div class="card"><h2>Dernières requêtes DNS</h2><div class="table-scroll" id="dns"></div></div>
@@ -600,7 +605,7 @@ async function renderDevice(id) {
   const load = async () => {
     try {
       const hourAgo = Date.now() - 3600 * 1000;
-      const [devices, risk, sys, net, tests, dns, gps, events, measures, history, mapEvents] = await Promise.all([
+      const [devices, risk, sys, net, tests, dns, gps, events, measures, history, mapEvents, siteTests] = await Promise.all([
         api('/api/devices'),
         api(`/api/analysis/latest?${qs({ device_id: id })}`).catch(() => null),
         api(`/api/data/system_metrics?${qs({ device_id: id, since: hourAgo, limit: 2000 })}`),
@@ -612,6 +617,7 @@ async function renderDevice(id) {
         api(`/api/data/rrc_messages?${qs({ device_id: id, kind: 'measurement', limit: 1 })}`),
         api(`/api/data/ml_predictions?${qs({ device_id: id, kind: 'risk', since: Date.now() - 86400 * 1000, limit: 2000 })}`),
         api(`/api/data/rrc_messages?${qs({ device_id: id, kind: 'android_event', since: Date.now() - mapPeriod, limit: 500 })}`),
+        api(`/api/data/network_metrics?${qs({ device_id: id, kind: 'site', limit: 50 })}`),
       ]);
 
       const device = devices.find(d => d._id === id);
@@ -628,6 +634,7 @@ async function renderDevice(id) {
       renderMap(gps.slice().reverse(), mapEvents.slice().reverse());
       renderSignaling(events, measures[0]);
       renderTests(tests);
+      renderSiteTests(siteTests);
       renderDns(dns);
       $('#error').textContent = '';
     } catch (err) {
@@ -990,6 +997,27 @@ function renderTests(tests) {
         return `<tr><td>${time(t.timestamp)}</td><td>${esc(name)}</td><td>${esc(result)}</td></tr>`;
       }).join('')}</table>`
     : '<div class="muted">Aucun test lancé depuis l\'app</div>';
+}
+
+const VERDICT_VARS = { 'Rapide': '--ok', 'Correct': '--warn', 'Lent': '--danger', 'Échec': '--danger' };
+
+function renderSiteTests(rows) {
+  $('#site-tests').innerHTML = rows.length
+    ? `<table><tr><th>Heure</th><th>Site</th><th>Connexion</th><th>DNS</th><th>TCP</th><th>TLS</th><th>1re réponse</th><th>Total</th><th>Code</th><th>Verdict</th><th>Lancement</th></tr>${rows.map(r => `
+        <tr>
+          <td>${esc(dateTime(r.timestamp))}</td>
+          <td title="${esc(r.url)}">${esc(r.name)}</td>
+          <td>${esc(r.transport ?? '')}${r.transport === 'Mobile' && r.networkType ? ` (${esc(r.networkType)})` : ''}</td>
+          <td class="num">${n(r.dnsMs, 0, ' ms')}</td>
+          <td class="num">${n(r.tcpMs, 0, ' ms')}</td>
+          <td class="num">${n(r.tlsMs, 0, ' ms')}</td>
+          <td class="num">${n(r.responseMs, 0, ' ms')}</td>
+          <td class="num"><b>${n(r.totalMs, 0, ' ms')}</b></td>
+          <td class="num">${esc(r.statusCode ?? '')}</td>
+          <td><span class="badge" style="color:var(${VERDICT_VARS[r.verdict] || '--muted'})" ${r.error ? `title="${esc(r.error)}"` : ''}>${esc(r.verdict)}</span></td>
+          <td class="muted">${r.auto ? 'automatique' : 'manuel'}</td>
+        </tr>`).join('')}</table>`
+    : '<div class="muted">Aucun test de site : utilise « Tester un site » dans l\'onglet Réseau de l\'app</div>';
 }
 
 function renderDns(dns) {

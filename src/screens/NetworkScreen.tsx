@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ScrollView, View, StyleSheet, PermissionsAndroid, TouchableOpacity } from 'react-native';
 import { Text, Theme, useTheme, useThemedStyles } from '../ui/theme';
+import SiteTestsCard from './SiteTestsCard';
 import { SignalSample, SignalChart, detectSignal, qualityIndex, qualityColors, signalBars, SIGNAL_SCALES, QUALITY_NAMES } from '../ui/signal';
 import NetworkMetrics, { ConnectionInfo, WifiInfo, MobileInfo } from '../native/NetworkMetrics';
 import NetworkTests, { DnsResult, TcpResult, HttpResult, ThroughputResult } from '../native/NetworkTests';
@@ -414,6 +415,8 @@ export default function NetworkScreen() {
           ))
         )}
       </View>
+
+      <SiteTestsCard />
 
       <View style={styles.card}>
         <Text display style={styles.title}>Tests réseau actifs</Text>
